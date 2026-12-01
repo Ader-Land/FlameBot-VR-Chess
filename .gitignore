@@ -1,0 +1,17 @@
+# Unreal Engine tarafından üretilen klasörler
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/
+.vs/
+*.sln
+*.suo
+*.VC.db
+*.opensdf
+*.sdf
+Plugins/*/Binaries/
+Plugins/*/Intermediate/
+
+# Meta XR plugin: not redistributable, see README
+Plugins/MetaXR/
