@@ -16,6 +16,7 @@ char FlameBot_GetTurn();
 int  FlameBot_GetLegalMoves(const char* square, char* outBuf, int bufSize);
 int  FlameBot_GetAllLegalMoves(char* outBuf, int bufSize);
 int  FlameBot_GetBestMove(int moveTimeMs, char* outBuf, int bufSize);
+int  FlameBot_GetBestMoveEx(int moveTimeMs, int maxDepth, char* outBuf, int bufSize);
 int  FlameBot_GetGameState();
 int  FlameBot_IsInCheck();
 

@@ -7,6 +7,9 @@
 /**
  * Tek oyunculuda bota karsi oyun; ag oyununda (listen server) en fazla iki oyuncu.
  * Ikinci oyuncu gelince / gidince tahtaya bildirilir.
+ *
+ * Yayin modu (PC "-Broadcast"): host oynamaz; en fazla iki uzak oyuncu baglanir. Ilk baglanan Beyaz, ikinci Siyah
+ * koltugunu alir (pawn'in Seat'i); koltuk dolulugu tahtaya SeatMask olarak bildirilir.
  */
 UCLASS()
 class FLAMEBOT_API AChessGameMode : public AGameModeBase
@@ -22,4 +25,10 @@ public:
 
 private:
 	void NotifyBoard(bool bOpponentPresent);
+
+	bool IsBroadcastMode() const;
+
+	/** Uzak oyuncularin koltuk dolulugu (bit0 Beyaz, bit1 Siyah); Exclude cikan oyuncudur. */
+	uint8 ComputeSeatMask(const AController* Exclude) const;
+	void NotifySeats(const AController* Exclude);
 };

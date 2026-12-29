@@ -15,11 +15,14 @@ public class FlameBot : ModuleRules
 			"HeadMountedDisplay",
 			"XRBase",
 			"PhysicsCore",
+			"RenderCore",
 			"FlameBotPlugin",
 			"NetCore",
 			"Sockets",
 			"OnlineSubsystem",
-			"OnlineSubsystemUtils"
+			"OnlineSubsystemUtils",
+			"Slate",
+			"SlateCore"
 		});
 	}
 }

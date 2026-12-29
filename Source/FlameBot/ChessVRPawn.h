@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
@@ -70,6 +70,18 @@ public:
 
 	UFUNCTION(Server, Unreliable)
 	void ServerSetPose(const FChessAvatarPose& Pose);
+
+	/** Yayin modu koltugu: 0 yok (izleyici / host), 1 Beyaz, 2 Siyah. Host atar, istemciye replike edilir. */
+	uint8 GetSeat() const { return Seat; }
+	void SetSeat(uint8 NewSeat) { Seat = NewSeat; }
+
+	UFUNCTION()
+	void OnRep_Seat();
+
+	// --- Tanitim videosu (yalniz -ChessDemo): poz yonetmenden gelir, tutma / basma oyunun kendi kodudur ---
+	void DemoSetPose(const FTransform& Head, const FTransform& Left, const FTransform& Right, const FTransform& LeftAimPose, const FTransform& RightAimPose, float Fov, bool bShowHands);
+	void DemoGrip(bool bLeft, bool bPressed);
+	void DemoTrigger(bool bLeft);
 
 	/** Firlatma hizi carpani ve ust siniri (cm/sn). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
@@ -148,6 +160,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
 	float DesktopCameraPitch = -55.f;
 
+	/** Yayin hostu (PC hakem ekrani) kamera yuksekligi (cm). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
+	float BroadcastCameraHeight = 1000.f;
+
+public:
+	/** Yayin kamerasinin yatay kaymasi (cm); katman tahtayi ortmesin diye HUD ayarlar. */
+	FVector2D BroadcastCameraOffset = FVector2D::ZeroVector;
+	void SetBroadcastFraming(const FVector& CameraLocal);
+	bool IsPanelView() const { return bDesktopPanelView; }
+	void ToggleRefereeMenu();
+
+
 protected:
 	UPROPERTY(VisibleAnywhere, Category="Components")
 	TObjectPtr<USceneComponent> VROrigin;
@@ -212,7 +236,28 @@ protected:
 	UPROPERTY(Replicated)
 	FChessAvatarPose RepPose;
 
+	UPROPERTY(ReplicatedUsing=OnRep_Seat)
+	uint8 Seat = 0;
+
 private:
+	/** Ag oyununda bu pawn'in oyuncu rengi (true: Beyaz). Yayin modunda koltuktan; yoksa false. */
+	bool ResolveNetSide(bool& bOutWhite);
+	void HostRematchPressed();
+	void HostAcceptPressed();
+	void HostDeclinePressed();
+	void ToggleBroadcastHud();
+	// Yayin hostu satranc saati tuslari.
+	void HostClockToggle();
+	void HostBaseUp();
+	void HostBaseDown();
+	void HostIncUp();
+	void HostIncDown();
+	void HostWhiteMinus();
+	void HostWhitePlus();
+	void HostBlackMinus();
+	void HostBlackPlus();
+	AChessBoardActor* HostBoard();
+	bool IsBroadcastHostLocal();
 	void LocalInit();
 	void SetOwnHandModelsVisible(bool bVisible);
 	void SendPose(float DeltaSeconds);

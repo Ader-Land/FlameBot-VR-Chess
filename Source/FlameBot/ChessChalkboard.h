@@ -1,8 +1,9 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "Components/TextRenderComponent.h"
+#include "ChessUiStyle.h"
 #include "ChessChalkboard.generated.h"
 
 class UStaticMeshComponent;
@@ -44,14 +45,18 @@ struct FChessSettings
 
 	/** true: birakilan tas firlatilir (fizik). false: birakinca oynanabilir kareye ya da eski yerine suzulur. */
 	UPROPERTY(BlueprintReadWrite, Category="Settings")
-	bool bThrow = true;
+	bool bThrow = false;
 
 	UPROPERTY(BlueprintReadWrite, Category="Settings")
 	bool bSound = true;
 
-	/** 0 = Kolay, 1 = Orta, 2 = Zor (botun dusunme suresi). */
+	/** 0 = Kolay, 1 = Orta, 2 = Zor (botun dusunme suresi ve derinligi). */
 	UPROPERTY(BlueprintReadWrite, Category="Settings")
 	int32 BotLevel = 1;
+
+	/** Bot motoru: 0 = Ignis (varsayilan), 1 = FlameBot. Yalnizca bota karsi oyunlarda gecerli. */
+	UPROPERTY(BlueprintReadWrite, Category="Settings")
+	int32 BotEngine = 0;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnChessSettingsChanged, const FChessSettings&, Settings);
@@ -76,10 +81,10 @@ struct FChalkButton
 };
 
 /**
- * Kara tahta panosu. On yuz = yerel +X.
- * Ana sayfa: sol yari hamle gecmisi (Beyaz | Siyah), sag ust oyun durumu, sag alt Yeni Oyun / Geri Al / Ayarlar.
+ * Kara tahta panosu (yesil kulup tahtasi). On yuz = yerel +X.
+ * Ana sayfa: ustte iki saat plakasi (Beyaz | Siyah), ortada solda oyun durumu, sagda hamle listesi, altta dugme seridi.
  * Yeni Oyun sayfasi: Beyaz ya da Siyah olarak baslama secimi.
- * Ayarlar sayfasi: konfor ayarlari satirlari ([-] deger [+]) ve Geri butonu.
+ * Ayarlar sayfasi: "Oyun" ve "Hareket" sekmeleri, ([-] deger [+]) satirlari ve Geri butonu.
  * Butonlara el yaklastirilarak (VR), lazer + trigger ile ya da fare ile (PC) basilir.
  * Yerel +Y = izleyicinin soluna dogrudur.
  */
@@ -94,6 +99,7 @@ public:
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void Tick(float DeltaSeconds) override;
 
 	/** Ag oyunu dugmeleri (rovans, beraberlik, teslim, teklif kabul/ret). */
 	UPROPERTY(BlueprintAssignable, Category="Chalkboard")
@@ -102,9 +108,22 @@ public:
 	/** Test: verilen kimlikteki dugmeye bas (sayfasi acik ve gorunur olmali). */
 	bool DebugPressId(int32 Id);
 	int32 DebugGetPage() const { return CurrentPage; }
+	/** Tanitim videosu: acik sayfadaki dugmenin dunya konumu. */
+	bool DemoButtonLocation(int32 Id, FVector& Out) const;
 
-	/** Ag oyunu dugmelerini goster/gizle; gelen teklif varsa Kabul/Reddet gorunur. */
-	void SetNetUi(bool bNetGame, bool bIncomingOffer);
+	/**
+	 * Ag oyunu dugmelerini goster/gizle; gelen teklif varsa Kabul/Reddet gorunur.
+	 * BroadcastMode: 0 normal, 1 yayin modunda oyuncu (sadece Beraberlik / Teslim), 2 yayin hostu (ag dugmeleri yok).
+	 */
+	void SetNetUi(bool bNetGame, bool bIncomingOffer, int32 BroadcastMode = 0);
+
+	/** Yayin ekrani (HUD) icin: hamle gecmisi (Beyaz ve Siyah sutunlari, satir satir). */
+	/** Yaziyi verilen boyda yazar; MaxWidth'e sigmiyorsa kucultur. */
+	static void FitText(UTextRenderComponent* T, const FString& Text, float Size, float MaxWidth);
+	/** Ustteki iki saat plakasi ([0] Beyaz, [1] Siyah). */
+	void SetPlates(const FChessPlate& White, const FChessPlate& Black);
+	const TArray<FString>& GetWhiteMoves() const { return WhiteMoves; }
+	const TArray<FString>& GetBlackMoves() const { return BlackMoves; }
 
 	/** Pano genisligi / yuksekligi (cm). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chalkboard")
@@ -120,10 +139,6 @@ public:
 	/** Buton basma mesafesi (cm): el butonun on yuzune bu kadar yaklasinca basilir. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chalkboard")
 	float PokeDistance = 6.f;
-
-	/** Gosterilecek en fazla hamle satiri. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chalkboard")
-	int32 MaxHistoryRows = 16;
 
 	/** Yeni Oyun sayfasindan renk secilince yayinlanir (true = oyuncu Beyaz). */
 	UPROPERTY(BlueprintAssignable, Category="Chalkboard")
@@ -196,7 +211,7 @@ private:
 		BtnAccept = 30, BtnDecline = 31,
 		BtnJoinSlot0 = 40, BtnJoinSlot1 = 41, BtnJoinSlot2 = 42, BtnJoinRefresh = 43, BtnJoinIp = 44, BtnJoinBack = 45,
 		BtnKeyFirst = 50, BtnKeyLast = 61, BtnIpConnect = 62, BtnIpBack = 63,
-		BtnRowBase = 100, BtnBack = 200
+		BtnRowBase = 100, BtnBack = 200, BtnTabGame = 210, BtnTabMove = 211
 	};
 	void RefreshNetTexts();
 	/** Buton / satir tablolarini bilesen adlarindan yeniden kurar (haritadaki eski kayitli diziye bagli kalmaz). */
@@ -206,7 +221,8 @@ private:
 	class UChessNetSubsystem* GetNet() const;
 	void SetButtonHidden(int32 Id, bool bHide, bool& bChanged);
 	void SetButtonLabel(int32 Id, const FString& Text);
-	static constexpr int32 NumRows = 8;
+	static constexpr int32 NumRows = 9;
+	static constexpr int32 HistoryRows = 7;
 
 	void Layout();
 	void ApplyPage();
@@ -214,6 +230,9 @@ private:
 	void RebuildHistory();
 	void RefreshSettingsTexts();
 	void RefreshButtonMaterials();
+	void StyleText(UTextRenderComponent* T);
+	void RefreshRowVisibility();
+	void RefreshPlates();
 	UStaticMeshComponent* MakeCube(const TCHAR* Name, UMaterialInterface* Mat, bool bCollision = false);
 	UTextRenderComponent* MakeText(const TCHAR* Name, EHorizTextAligment HAlign, EVerticalTextAligment VAlign, FColor Color);
 	void AddButton(int32 Id, int32 Page, const TCHAR* LabelText);
@@ -230,11 +249,20 @@ private:
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LegLeft;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LegRight;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineVertMain;
-	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineVertHistory;
-	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineHorizRight;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineHeader;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineFooter;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LineSettingsTitle;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> PlateWhiteBg;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> PlateBlackBg;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> PlateWhiteFlag;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> PlateBlackFlag;
 
+	UPROPERTY() TObjectPtr<UTextRenderComponent> StatusDetail;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> MoveNumText;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> WhiteValue;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> BlackValue;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> WhiteSide;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> BlackSide;
 	UPROPERTY() TObjectPtr<UTextRenderComponent> StatusText;
 	UPROPERTY() TObjectPtr<UTextRenderComponent> WhiteHeader;
 	UPROPERTY() TObjectPtr<UTextRenderComponent> BlackHeader;
@@ -254,11 +282,17 @@ private:
 
 	UPROPERTY() TObjectPtr<UStaticMesh> CubeMesh;
 	UPROPERTY() TObjectPtr<UStaticMesh> GearMesh;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatBoard;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatDeep;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatRaised;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatChalk;
-	UPROPERTY() TObjectPtr<UMaterialInterface> MatLine;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatDim;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatBrass;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatBrassLit;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatFlag;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatFrame;
-	UPROPERTY() TObjectPtr<UMaterialInterface> MatButton;
-	UPROPERTY() TObjectPtr<UMaterialInterface> MatButtonHover;
+	UPROPERTY() TObjectPtr<class UFont> UiFont;
+	UPROPERTY() TObjectPtr<UMaterialInterface> TextMat;
 	UPROPERTY() TObjectPtr<USoundBase> ClickSound;
 
 	UPROPERTY() FChessSettings Settings;
@@ -270,7 +304,12 @@ private:
 	int32 PointerButton = INDEX_NONE;
 	bool bNewGameHighlight = false;
 	bool bSettingsLoaded = false;
+	int32 SettingsTab = 0;   // 0 Oyun, 1 Hareket
+	FChessPlate Plates[2];
+	int32 PressedButton = INDEX_NONE;
+	float PressTime = 0.f;
 	bool bNetUi = false;
+	int32 BroadcastUiMode = 0;
 	int32 ChoiceMode = 0;   // renk sayfasi: 0 bota karsi, 1 oyun kur
 	FString IpEntry;
 	FDelegateHandle NetChangedHandle;

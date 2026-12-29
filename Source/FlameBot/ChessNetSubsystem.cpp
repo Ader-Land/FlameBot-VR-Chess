@@ -1,4 +1,4 @@
-#include "ChessNetSubsystem.h"
+﻿#include "ChessNetSubsystem.h"
 
 #include "CoreGlobals.h"
 #include "Engine/Engine.h"
@@ -8,7 +8,9 @@
 #include "IPAddress.h"
 #include "Interfaces/OnlineSessionInterface.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/Parse.h"
 #include "OnlineSessionSettings.h"
 #include "OnlineSubsystem.h"
 #include "OnlineSubsystemUtils.h"
@@ -31,6 +33,8 @@ static IOnlineSessionPtr GetSessions(const UWorld* World)
 void UChessNetSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	// Yayin (turnuva) modu: PC "-Broadcast" ile acilirsa kendiliginden host olur ve oynamaz.
+	bBroadcastHost = FParse::Param(FCommandLine::Get(), TEXT("Broadcast"));
 	if (GEngine)
 	{
 		NetFailureHandle = GEngine->OnNetworkFailure().AddUObject(this, &UChessNetSubsystem::HandleNetworkFailure);
@@ -199,7 +203,7 @@ void UChessNetSubsystem::FindGames()
 	if (!S.IsValid())
 	{
 		bSearching = false;
-		StatusText = TEXT("Arama yapilamiyor\nIP ile baglanin");
+		StatusText = TEXT("Arama yapılamıyor\nIP ile bağlanın");
 		OnNetChanged.Broadcast();
 		return;
 	}
@@ -214,7 +218,7 @@ void UChessNetSubsystem::FindGames()
 		FOnFindSessionsCompleteDelegate::CreateUObject(this, &UChessNetSubsystem::OnFindSessionsComplete));
 
 	bSearching = true;
-	StatusText = TEXT("Ayni agda oyun araniyor...");
+	StatusText = TEXT("Aynı ağda oyun aranıyor...");
 	OnNetChanged.Broadcast();
 
 	if (!S->FindSessions(0, Search.ToSharedRef()))
@@ -251,7 +255,7 @@ void UChessNetSubsystem::OnFindSessionsComplete(bool bWasSuccessful)
 
 	StatusText = Found.Num() > 0
 		? FString::Printf(TEXT("%d oyun bulundu"), Found.Num())
-		: FString(TEXT("Oyun bulunamadi\nIP ile deneyin"));
+		: FString(TEXT("Oyun bulunamadı\nIP ile deneyin"));
 	OnNetChanged.Broadcast();
 }
 
@@ -269,7 +273,7 @@ void UChessNetSubsystem::JoinAddress(const FString& InAddress)
 	APlayerController* PC = GetGameInstance() ? GetGameInstance()->GetFirstLocalPlayerController() : nullptr;
 	if (!PC) return;
 
-	StatusText = FString::Printf(TEXT("Baglaniliyor...\n%s"), *Address);
+	StatusText = FString::Printf(TEXT("Bağlanılıyor...\n%s"), *Address);
 	OnNetChanged.Broadcast();
 	UE_LOG(LogTemp, Log, TEXT("[ChessNet] Baglaniliyor: %s"), *Address);
 	PC->ClientTravel(Address, TRAVEL_Absolute);
@@ -299,15 +303,15 @@ void UChessNetSubsystem::LeaveToBot(bool bPlayerWhite)
 void UChessNetSubsystem::HandleNetworkFailure(UWorld* World, UNetDriver* NetDriver, ENetworkFailure::Type FailureType, const FString& ErrorString)
 {
 	UE_LOG(LogTemp, Warning, TEXT("[ChessNet] Ag hatasi: %s"), *ErrorString);
-	DisconnectMessage = TEXT("Baglanti koptu\nTek oyunculuya donuldu");
-	StatusText = TEXT("Baglanti koptu");
+	DisconnectMessage = TEXT("Bağlantı koptu\nTek oyunculuya dönüldü");
+	StatusText = TEXT("Bağlantı koptu");
 	OnNetChanged.Broadcast();
 }
 
 void UChessNetSubsystem::HandleTravelFailure(UWorld* World, ETravelFailure::Type FailureType, const FString& ErrorString)
 {
 	UE_LOG(LogTemp, Warning, TEXT("[ChessNet] Baglanilamadi: %s"), *ErrorString);
-	DisconnectMessage = TEXT("Baglanilamadi\nIP'yi kontrol edin");
-	StatusText = TEXT("Baglanilamadi");
+	DisconnectMessage = TEXT("Bağlanılamadı\nIP'yi kontrol edin");
+	StatusText = TEXT("Bağlanılamadı");
 	OnNetChanged.Broadcast();
 }

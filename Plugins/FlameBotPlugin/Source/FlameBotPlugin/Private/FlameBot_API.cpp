@@ -295,7 +295,13 @@ int FlameBot_GetAllLegalMoves(char* outBuf, int bufSize) {
 }
 
 int FlameBot_GetBestMove(int moveTimeMs, char* outBuf, int bufSize) {
+    return FlameBot_GetBestMoveEx(moveTimeMs, 64, outBuf, bufSize);
+}
+
+int FlameBot_GetBestMoveEx(int moveTimeMs, int maxDepth, char* outBuf, int bufSize) {
     if (!outBuf || bufSize <= 0) return 0;
+    if (maxDepth < 1) maxDepth = 1;
+    if (maxDepth > 64) maxDepth = 64;
 
     double timeSeconds = moveTimeMs / 1000.0;
     if (timeSeconds < 0.01) timeSeconds = 1.0;
@@ -311,7 +317,7 @@ int FlameBot_GetBestMove(int moveTimeMs, char* outBuf, int bufSize) {
     }
 
     g_searchBot.setTimeLimit(timeSeconds);
-    Chess::Move bestMove = g_searchBot.getBestMove(boardCopy, 64);
+    Chess::Move bestMove = g_searchBot.getBestMove(boardCopy, maxDepth);
     std::string result = moveToStringAPI(bestMove);
 
     // Terfi: motor hep Vezir secer; burada Vezir / Kale / Fil / At kisa aramayla karsilastirilir

@@ -58,6 +58,9 @@ public:
 	void LeaveToBot(bool bPlayerWhite);
 
 	bool GetHostPlaysWhite() const { return bHostWhite; }
+
+	/** PC "-Broadcast" ile acildi: host oynamaz, iki gozluk istemci olarak baglanir (hakem / yayin ekrani). */
+	bool IsBroadcastHost() const { return bBroadcastHost; }
 	bool IsSearching() const { return bSearching; }
 	const TArray<FChessFoundGame>& GetFoundGames() const { return Found; }
 	const FString& GetStatusText() const { return StatusText; }
@@ -87,6 +90,7 @@ private:
 	FString CachedLocalIp;
 	FString DisconnectMessage;
 	bool bHostWhite = true;
+	bool bBroadcastHost = false;
 	bool bSearching = false;
 	bool bPendingHost = false;
 

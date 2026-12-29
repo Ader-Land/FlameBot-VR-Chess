@@ -3,6 +3,14 @@
 #include "CoreMinimal.h"
 #include "FlameBotTypes.generated.h"
 
+// Satranç motoru (bot) seçimi
+UENUM(BlueprintType)
+enum class EFlameBackend : uint8
+{
+    Ignis       UMETA(DisplayName = "Ignis"),
+    FlameBot    UMETA(DisplayName = "FlameBot")
+};
+
 // Taş tipleri
 UENUM(BlueprintType)
 enum class EFlameChessPiece : uint8

@@ -1,4 +1,6 @@
-#include "ChessBoardActor.h"
+﻿#include "ChessBoardActor.h"
+#include "ChessDemoDirector.h"
+#include "Engine/Font.h"
 
 #include "ChessChalkboard.h"
 #include "ChessNetSubsystem.h"
@@ -6,7 +8,9 @@
 #include "Engine/GameInstance.h"
 #include "Net/UnrealNetwork.h"
 #include "Misc/CommandLine.h"
+#include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
+#include "RenderTimer.h"
 #include "Misc/Parse.h"
 #include "UnrealClient.h"
 #include "Camera/CameraComponent.h"
@@ -25,6 +29,7 @@
 #include "GameFramework/PlayerController.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Materials/MaterialInterface.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/ConstructorHelpers.h"
 
 namespace
@@ -49,6 +54,45 @@ AChessBoardActor::AChessBoardActor()
 
 	Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	SetRootComponent(Root);
+
+	// Yayin modu: oyuncunun karsi kenarinda havada duran iki saat plakasi (baslangicta gizli).
+	UiFont = FindAsset<UFont>(ChessUi::FontPath);
+	UiTextMat = FindAsset<UMaterialInterface>(ChessUi::TextMaterialPath);
+	UiDeep = FindAsset<UMaterialInterface>(TEXT("/Game/Chess/UI/MI_UI_BoardDeep.MI_UI_BoardDeep"));
+	UiBrass = FindAsset<UMaterialInterface>(TEXT("/Game/Chess/UI/MI_UI_Brass.MI_UI_Brass"));
+	UiFlag = FindAsset<UMaterialInterface>(TEXT("/Game/Chess/UI/MI_UI_Flag.MI_UI_Flag"));
+	UiWood = FindAsset<UMaterialInterface>(TEXT("/Game/Chess/UI/MI_UI_Wood.MI_UI_Wood"));
+	auto MakeClockText = [this](const TCHAR* Name, EHorizTextAligment Align)
+	{
+		UTextRenderComponent* T = CreateDefaultSubobject<UTextRenderComponent>(Name);
+		T->SetupAttachment(Root);
+		T->SetHorizontalAlignment(Align);
+		T->SetVerticalAlignment(EVRTA_TextCenter);
+		T->SetWorldSize(40.f);
+		T->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		T->SetCastShadow(false);
+		T->SetVisibility(false);
+		return T;
+	};
+	auto MakeSlab = [this](const TCHAR* Name, const FVector& SizeCm)
+	{
+		UStaticMeshComponent* M = CreateDefaultSubobject<UStaticMeshComponent>(Name);
+		M->SetupAttachment(Root);
+		M->SetRelativeScale3D(SizeCm / 100.f); // motor kupu 100 cm
+		M->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		M->SetCastShadow(false);
+		M->SetVisibility(false);
+		return M;
+	};
+	AirClockOpponent = MakeClockText(TEXT("AirClockOpponent"), EHTA_Right);
+	AirClockSelf = MakeClockText(TEXT("AirClockSelf"), EHTA_Right);
+	AirNameOpponent = MakeClockText(TEXT("AirNameOpponent"), EHTA_Left);
+	AirNameSelf = MakeClockText(TEXT("AirNameSelf"), EHTA_Left);
+	AirResult = MakeClockText(TEXT("AirResult"), EHTA_Center);
+	AirClockBack = MakeSlab(TEXT("AirClockBack"), FVector(3.f, 320.f, 148.f));
+	AirPlateOpponent = MakeSlab(TEXT("AirPlateOpponent"), FVector(2.f, 304.f, 66.f));
+	AirPlateSelf = MakeSlab(TEXT("AirPlateSelf"), FVector(2.f, 304.f, 66.f));
+	AirResultBack = MakeSlab(TEXT("AirResultBack"), FVector(2.f, 380.f, 52.f));
 
 	CubeMesh = FindAsset<UStaticMesh>(TEXT("/Engine/BasicShapes/Cube.Cube"));
 
@@ -131,7 +175,7 @@ AChessBoardActor::AChessBoardActor()
 	StatusText->SetHorizontalAlignment(EHTA_Center);
 	StatusText->SetVerticalAlignment(EVRTA_TextBottom);
 	StatusText->SetTextRenderColor(FColor(255, 240, 200));
-	StatusText->SetText(FText::FromString(TEXT("FlameBot")));
+	StatusText->SetText(FText::FromString(TEXT("64 Adım")));
 
 	LayoutBoard();
 }
@@ -146,7 +190,9 @@ UMaterialInterface* AChessBoardActor::BaseSquareMaterial(int32 Index) const
 {
 	const int32 File = Index % 8 + 1;
 	const int32 Rank = Index / 8 + 1;
-	return ((File + Rank) % 2 == 0) ? MatDark : MatLight; // a1 koyu
+	const bool bDark = (File + Rank) % 2 == 0; // a1 koyu
+	if (UMaterialInterface* Broadcast = bDark ? MatBroadcastDark : MatBroadcastLight) return Broadcast;
+	return bDark ? MatDark : MatLight;
 }
 
 FVector AChessBoardActor::SquareLocation(int32 Index) const
@@ -249,6 +295,7 @@ void AChessBoardActor::UpdateCoordinateLabels()
 void AChessBoardActor::BeginPlay()
 {
 	Super::BeginPlay();
+	AChessDemoDirector::SpawnIfActive(GetWorld());
 
 	Bot = NewObject<UFlameBotWrapper>(this);
 	Bot->OnBotMoveReady.AddDynamic(this, &AChessBoardActor::HandleBotMove);
@@ -274,6 +321,8 @@ void AChessBoardActor::BeginPlay()
 	}
 
 	UFlameBotWrapper::InitEngine();
+	bEngineReady = true;
+	ApplyEngineChoice(false); // ag / yayin ise FlameBot, degilse secilen motor
 	if (Chalkboard) Chalkboard->OnPvpAction.AddDynamic(this, &AChessBoardActor::HandlePvpAction);
 
 	const ENetMode NetMode = GetNetMode();
@@ -282,8 +331,29 @@ void AChessBoardActor::BeginPlay()
 		// Host: bos tahtayla baslar, ikinci oyuncuyu bekler.
 		NetState = FChessNetState();
 		NetState.bHostWhite = GetNet() ? GetNet()->GetHostPlaysWhite() : true;
+		NetState.bBroadcast = GetNet() && GetNet()->IsBroadcastHost();
+		if (NetState.bBroadcast) NetState.bHostWhite = true; // host oynamaz; etiketler Beyaz'a bakar
 		NetState.Epoch = 1;
 		bPlayerWhite = NetState.bHostWhite;
+		if (NetState.bBroadcast)
+		{
+			// Turnuva yesili: beyaz da siyah da bu zeminden ayrilir.
+			auto Tinted = [this](UMaterialInterface* Base, const FColor& Srgb) -> UMaterialInterface*
+			{
+				UMaterialInstanceDynamic* Mid = Base ? UMaterialInstanceDynamic::Create(Base, this) : nullptr;
+				if (Mid) Mid->SetVectorParameterValue(TEXT("Color"), FLinearColor::FromSRGBColor(Srgb));
+				return Mid;
+			};
+			MatBroadcastLight = Tinted(MatLight, FColor(138, 154, 110));
+			MatBroadcastDark = Tinted(MatDark, FColor(66, 94, 60));
+			LoadClockSettings();
+			ResetClock();
+			if (GConfig)
+			{
+				GConfig->GetString(TEXT("FlameBotBroadcast"), TEXT("WhiteName"), MatchInfo.WhiteName, GGameUserSettingsIni);
+				GConfig->GetString(TEXT("FlameBotBroadcast"), TEXT("BlackName"), MatchInfo.BlackName, GGameUserSettingsIni);
+			}
+		}
 		UpdateCoordinateLabels();
 		RebuildFromLog(TArray<FString>());
 		ApplyNetState();
@@ -305,6 +375,15 @@ void AChessBoardActor::BeginPlay()
 	}
 	else
 	{
+		if (UChessNetSubsystem* Net = GetNet())
+		{
+			if (Net->IsBroadcastHost())
+			{
+				// Yayin modu (-Broadcast): tek basina bot oyunu yok; kendiliginden host ol (harita "listen" ile yeniden acilir).
+				Net->HostGame(true);
+				return;
+			}
+		}
 		if (!TryResumeSavedGame()) StartNewGame();
 		ShowStartupMessage();
 	}
@@ -312,6 +391,11 @@ void AChessBoardActor::BeginPlay()
 
 void AChessBoardActor::StartNewGame()
 {
+	if (NetState.bBroadcast)
+	{
+		if (HasAuthority()) HostNewGame(false); // yayin modunda yeni oyunu sadece host baslatir
+		return;
+	}
 	if (IsNetGame())
 	{
 		LocalOffer(EChessOffer::NewGame); // ag oyununda rakibin onayi gerekir
@@ -322,6 +406,7 @@ void AChessBoardActor::StartNewGame()
 
 void AChessBoardActor::StartNewGameAs(bool bPlayerIsWhite)
 {
+	if (NetState.bBroadcast) return; // yayin modunda bota donus yok
 	if (IsNetGame())
 	{
 		// Kara tahtadan "Bota karsi" secildi: ag oyunundan cik.
@@ -338,6 +423,7 @@ void AChessBoardActor::StartNewGameAs(bool bPlayerIsWhite)
 	ResetMovingPieces();
 	ClearCaptured();
 
+	ApplyEngineChoice(false);
 	UFlameBotWrapper::NewGame();
 
 	bGameOver = false;
@@ -358,16 +444,56 @@ void AChessBoardActor::StartNewGameAs(bool bPlayerIsWhite)
 	if (!bPlayerWhite)
 	{
 		bBotThinking = true;
-		Bot->MakeBotMoveAsync(BotThinkTimeMs);
+		Bot->MakeBotMoveAsync(BotThinkTimeMs, BotMaxDepth);
 	}
 	UpdateStatus();
 	SaveGameProgress();
 }
 
+EFlameBackend AChessBoardActor::EffectiveEngine() const
+{
+	if (IsNetGame() || NetState.bBroadcast) return EFlameBackend::FlameBot;
+	if (const UChessNetSubsystem* Net = GetNet())
+	{
+		if (Net->IsBroadcastHost()) return EFlameBackend::FlameBot;
+	}
+	return DesiredEngine == 1 ? EFlameBackend::FlameBot : EFlameBackend::Ignis;
+}
+
+void AChessBoardActor::ApplyEngineChoice(bool bKeepGame)
+{
+	if (!bEngineReady) return;
+	const EFlameBackend Want = EffectiveEngine();
+	if (!bKeepGame)
+	{
+		UFlameBotWrapper::SetBackend(Want); // yeni oyun / acilis: cagiran NewGame ile devam eder
+		bEnginePending = false;
+		return;
+	}
+	if (bBotThinking)
+	{
+		bEnginePending = true; // dusunen motor hamlesini bitirsin; sonra gecilir
+		return;
+	}
+	bEnginePending = false;
+	if (UFlameBotWrapper::GetBackend() == Want) return;
+
+	const FString Fen = UFlameBotWrapper::SaveGame();
+	UFlameBotWrapper::SetBackend(Want);
+	UFlameBotWrapper::ReplayGame(MoveLog, Fen);
+	UE_LOG(LogTemp, Log, TEXT("[Chess] Bot motoru: %s"), *UFlameBotWrapper::GetBackendName());
+}
+
 void AChessBoardActor::ApplySettings(const FChessSettings& NewSettings)
 {
+	// Seviye: dusunme suresi + derinlik tavani (iki motorda da ayni).
 	static const int32 ThinkMs[] = { 200, 1000, 3000 };
-	BotThinkTimeMs = ThinkMs[FMath::Clamp(NewSettings.BotLevel, 0, 2)];
+	static const int32 Depths[] = { 3, 6, 64 };
+	const int32 Level = FMath::Clamp(NewSettings.BotLevel, 0, 2);
+	BotThinkTimeMs = ThinkMs[Level];
+	BotMaxDepth = Depths[Level];
+	DesiredEngine = FMath::Clamp(NewSettings.BotEngine, 0, 1);
+	ApplyEngineChoice(true);
 	bThrowEnabled = NewSettings.bThrow;
 	bSoundEnabled = NewSettings.bSound;
 }
@@ -387,6 +513,7 @@ void AChessBoardActor::SetPieceIdleCollision(UStaticMeshComponent* Comp)
 	Comp->SetCollisionResponseToAllChannels(ECR_Ignore);
 	Comp->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
 	Comp->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Block);
+	Comp->SetCollisionObjectType(ECC_PhysicsBody); // tum taslar ayni tur: ucan tas digerlerinin icinden gecer
 }
 
 void AChessBoardActor::SetupPieceComponent(UStaticMeshComponent* Comp, EFlameChessPiece Piece, EFlameChessSide Side)
@@ -601,22 +728,35 @@ void AChessBoardActor::UpdateStatus()
 			{
 				Color = bMyTurn ? FColor(255, 110, 110) : FColor(130, 255, 150);
 			}
-			else if (NetState.Result == 1 || NetState.Result == 2)
+			else if (NetState.Result == 1 || NetState.Result == 2 || NetState.Result == 4 || NetState.Result == 5)
 			{
-				const bool bWon = (NetState.Result == 1) == bPlayerWhite;
+				const bool bWon = (NetState.Result == 1 || NetState.Result == 4) == bPlayerWhite;
 				Color = bWon ? FColor(130, 255, 150) : FColor(255, 110, 110);
 			}
 			else
 			{
 				Color = FColor(150, 200, 255);
 			}
+			if (IsSpectatorHost()) Color = FColor(255, 215, 80);
 		}
 		else if (!NetState.bOpponentPresent)
 		{
 			UChessNetSubsystem* Net = GetNet();
-			Text = HasAuthority()
-				? FString::Printf(TEXT("Rakip bekleniyor\nIP: %s"), Net ? *Net->GetLocalIp() : TEXT("?"))
-				: FString(TEXT("Rakip ayrildi"));
+			if (NetState.bBroadcast)
+			{
+				Text = HasAuthority()
+					? FString::Printf(TEXT("Oyuncular bekleniyor\nBeyaz: %s  Siyah: %s\nIP: %s"),
+						(NetState.SeatMask & 1) ? TEXT("hazır") : TEXT("bekleniyor"),
+						(NetState.SeatMask & 2) ? TEXT("hazır") : TEXT("bekleniyor"),
+						Net ? *Net->GetLocalIp() : TEXT("?"))
+					: FString(TEXT("Diğer oyuncu bekleniyor"));
+			}
+			else
+			{
+				Text = HasAuthority()
+					? FString::Printf(TEXT("Rakip bekleniyor\nIP: %s"), Net ? *Net->GetLocalIp() : TEXT("?"))
+					: FString(TEXT("Rakip ayrıldı"));
+			}
 			Color = FColor(190, 215, 255);
 		}
 		else if (IsOfferIncoming())
@@ -626,43 +766,80 @@ void AChessBoardActor::UpdateStatus()
 		}
 		else if (NetState.Offer != EChessOffer::None)
 		{
-			Text = TEXT("Teklif gonderildi\nCevap bekleniyor");
-			Color = FColor(190, 215, 255);
+			if (NetState.bBroadcast)
+			{
+				const TCHAR* Who = NetState.bOfferByWhite ? TEXT("Beyaz") : TEXT("Siyah");
+				const TCHAR* What = RefereeRequestText(NetState.Offer);
+				Text = HasAuthority()
+					? FString::Printf(TEXT("%s %s\nK: kabul   X: reddet"), Who, What)
+					: FString::Printf(TEXT("%s %s\nHakem kararı bekleniyor"), Who, What);
+				Color = FColor(255, 215, 80);
+			}
+			else
+			{
+				Text = TEXT("Teklif gönderildi\nCevap bekleniyor");
+				Color = FColor(190, 215, 255);
+			}
+		}
+		else if (NetState.bBroadcast && Clock.IsEnabled() && !Clock.bRunning)
+		{
+			if (HasAuthority())
+			{
+				Text = Clock.bStarted ? TEXT("Saat duraklatıldı\nBoşluk: devam") : TEXT("Oyuncular hazır\nBoşluk: saati başlat");
+			}
+			else
+			{
+				Text = Clock.bStarted ? TEXT("Saat duraklatıldı") : TEXT("Hakem oyunu\nbaşlatacak");
+			}
+			Color = FColor(255, 215, 80);
 		}
 		else if (bAwaitingPromotion)
 		{
-			Text = TEXT("TERFI!\nBir tas sec");
+			Text = TEXT("Terfi\nBir taş seç");
 			Color = FColor(255, 215, 80);
 		}
 		else if (bAwaitingServer)
 		{
-			Text = TEXT("Hamle gonderiliyor...");
+			Text = TEXT("Hamle gönderiliyor");
 			Color = FColor(190, 215, 255);
+		}
+		else if (IsSpectatorHost())
+		{
+			// Hakem / yayin ekrani: oyuncuya gore degil, tarafsiz anlatim.
+			const bool bWhiteToMove = UFlameBotWrapper::GetTurn() == EFlameChessSide::White;
+			Text = bWhiteToMove ? TEXT("Sıra Beyaz'da") : TEXT("Sıra Siyah'ta");
+			if (CheckSquare != INDEX_NONE)
+			{
+				Text = FString(TEXT("Şah!\n")) + Text;
+				Color = FColor(255, 215, 80);
+			}
 		}
 		else if (bMyTurn)
 		{
 			if (CheckSquare != INDEX_NONE)
 			{
-				Text = TEXT("SAH!\nHamle sende");
+				Text = TEXT("Şah!\nHamle sende");
 				Color = FColor(255, 215, 80);
 			}
 			else
 			{
-				Text = bPlayerWhite ? TEXT("Hamle sende\n(Beyaz)") : TEXT("Hamle sende\n(Siyah)");
+				Text = bPlayerWhite ? TEXT("Sıra sende\nBeyaz taşlar") : TEXT("Sıra sende\nSiyah taşlar");
 			}
 		}
 		else
 		{
-			Text = TEXT("Rakip dusunuyor...");
+			Text = TEXT("Rakip düşünüyor");
 			Color = FColor(190, 215, 255);
 		}
 
 		DebugLastStatus = Text;
+		LastStatusColor = Color;
+		UpdateClockDisplay();
 		if (Chalkboard)
 		{
 			Chalkboard->SetStatus(Text, Color);
-			Chalkboard->SetNewGameHighlight(bGameOver);
-			Chalkboard->SetNetUi(true, IsOfferIncoming());
+			Chalkboard->SetNewGameHighlight(bGameOver && !NetState.bBroadcast);
+			Chalkboard->SetNetUi(true, IsOfferIncoming(), NetState.bBroadcast ? (HasAuthority() ? 2 : 1) : 0);
 		}
 		return;
 	}
@@ -676,25 +853,27 @@ void AChessBoardActor::UpdateStatus()
 	}
 	else if (bAwaitingPromotion)
 	{
-		Text = TEXT("TERFI!\nBir tas sec");
+		Text = TEXT("Terfi\nBir taş seç");
 		Color = FColor(255, 215, 80);
 	}
 	else if (bBotThinking)
 	{
-		Text = TEXT("Bot oynuyor...");
+		Text = TEXT("Bot düşünüyor");
 		Color = FColor(190, 215, 255);
 	}
 	else if (CheckSquare != INDEX_NONE)
 	{
-		Text = TEXT("SAH!\nHamle sende");
+		Text = TEXT("Şah!\nHamle sende");
 		Color = FColor(255, 215, 80);
 	}
 	else
 	{
-		Text = bPlayerWhite ? TEXT("Hamle sende\n(Beyaz)") : TEXT("Hamle sende\n(Siyah)");
+		Text = bPlayerWhite ? TEXT("Sıra sende\nBeyaz taşlar") : TEXT("Sıra sende\nSiyah taşlar");
 	}
 
 	DebugLastStatus = Text;
+	LastStatusColor = Color;
+	UpdateClockDisplay();
 	if (Chalkboard)
 	{
 		Chalkboard->SetStatus(Text, Color);
@@ -740,17 +919,24 @@ void AChessBoardActor::CheckGameEnd(bool bTrackDraws, bool bResetClock)
 		bGameOver = true;
 		if (IsNetGame())
 		{
-			GameOverText = (Turn == PlayerSide()) ? TEXT("SAH MAT!\nRakip kazandi") : TEXT("SAH MAT!\nTebrikler, kazandin!");
+			if (IsSpectatorHost())
+			{
+				GameOverText = (Turn == EFlameChessSide::White) ? TEXT("Şah mat\nSiyah kazandı") : TEXT("Şah mat\nBeyaz kazandı");
+			}
+			else
+			{
+				GameOverText = (Turn == PlayerSide()) ? TEXT("Şah mat\nRakip kazandı") : TEXT("Şah mat\nTebrikler, kazandın!");
+			}
 		}
 		else
 		{
-			GameOverText = (Turn == PlayerSide()) ? TEXT("SAH MAT!\nBot yendi") : TEXT("SAH MAT!\nTebrikler, yendin!");
+			GameOverText = (Turn == PlayerSide()) ? TEXT("Şah mat\nBot kazandı") : TEXT("Şah mat\nTebrikler, kazandın!");
 		}
 	}
 	else if (State == EFlameGameState::Stalemate)
 	{
 		bGameOver = true;
-		GameOverText = TEXT("Pat - Berabere");
+		GameOverText = TEXT("Berabere\nPat");
 	}
 	else if (bTrackDraws)
 	{
@@ -760,17 +946,20 @@ void AChessBoardActor::CheckGameEnd(bool bTrackDraws, bool bResetClock)
 		if (Repeats >= 3)
 		{
 			bGameOver = true;
-			GameOverText = TEXT("Berabere\n(uc kez tekrar)");
+			DrawReason = TEXT("Üç kez tekrar");
+			GameOverText = TEXT("Berabere\nÜç kez tekrar");
 		}
 		else if (HalfmoveClock >= 100)
 		{
 			bGameOver = true;
-			GameOverText = TEXT("Berabere\n(50 hamle kurali)");
+			DrawReason = TEXT("50 hamle kuralı");
+			GameOverText = TEXT("Berabere\n50 hamle kuralı");
 		}
 		else if (IsInsufficientMaterial())
 		{
 			bGameOver = true;
-			GameOverText = TEXT("Berabere\n(yetersiz materyal)");
+			DrawReason = TEXT("Yetersiz materyal");
+			GameOverText = TEXT("Berabere\nYetersiz materyal");
 		}
 	}
 }
@@ -875,7 +1064,7 @@ void AChessBoardActor::AfterPlayerMove(int32 FromIdx, int32 ToIdx, const FString
 	if (!bGameOver)
 	{
 		bBotThinking = true;
-		Bot->MakeBotMoveAsync(BotThinkTimeMs);
+		if (!bDemoHoldBot) Bot->MakeBotMoveAsync(BotThinkTimeMs, BotMaxDepth);
 	}
 	UpdateStatus();
 }
@@ -1240,6 +1429,7 @@ void AChessBoardActor::StartFlight(UStaticMeshComponent* Comp, int32 FromIdx, co
 	MovingComp = Comp;
 	MovingFrom = FromIdx;
 	ThrowTarget = INDEX_NONE;
+	bThrowLanded = false;
 	HitSoundsThisFlight = 0;
 	FlightTime = 0.f;
 	RestTimer = 0.f;
@@ -1253,7 +1443,7 @@ void AChessBoardActor::StartFlight(UStaticMeshComponent* Comp, int32 FromIdx, co
 	Comp->SetCollisionResponseToChannel(ECC_Visibility, ECR_Block);
 	Comp->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
 	Comp->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Block);
-	Comp->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Block);
+	Comp->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Ignore); // diger taslara carpip sekmesin
 	Comp->SetNotifyRigidBodyCollision(true); // carptigi kareleri OnPieceHit ile ogreniriz
 	Comp->SetSimulatePhysics(true);
 	Comp->SetEnableGravity(true);
@@ -1279,14 +1469,21 @@ void AChessBoardActor::OnPieceHit(UPrimitiveComponent* HitComponent, AActor* Oth
 		++HitSoundsThisFlight;
 		PlaySfx(SndHit, Hit.ImpactPoint, FMath::Clamp((Impulse - 1200.f) / 3000.f + 0.25f, 0.25f, 1.f), FMath::RandRange(0.92f, 1.08f));
 	}
-	if (ThrowTarget != INDEX_NONE) return;
+	if (bThrowLanded) return;
 
-	// Degdigi kare (kareye ya da uzerindeki tasa degmesi fark etmez); ilk OYNANABILIR olan hedef olur.
+	// Ilk dustugu yer hedefi belirler (kalktigi kare sayilmaz). O kare oynanabilir degilse,
+	// tas durunca durdugu kareye bakilir (TickMotion).
 	int32 File = 0, Rank = 0;
 	if (ResolveSquare(OtherComp, File, Rank))
 	{
 		const int32 Idx = ToIndex(File, Rank);
+		if (Idx == MovingFrom) return;
+		bThrowLanded = true;
 		if (LegalTargets.Contains(Idx)) ThrowTarget = Idx;
+	}
+	else if (OtherComp == Frame)
+	{
+		bThrowLanded = true; // cerceveye dustu
 	}
 }
 
@@ -1363,6 +1560,12 @@ void AChessBoardActor::TickMotion(float DeltaSeconds)
 		if (bRested || bTimeout)
 		{
 			// Durdu: ilk degdigi oynanabilir kareye suzul; hic degmediyse eski yerine don.
+			// (Ilk dustugu kare oynanabilir degilse durdugu kare; o da olmazsa eski yerine.)
+			if (ThrowTarget == INDEX_NONE && !bTimeout)
+			{
+				const int32 Rest = SquareIndexFromWorld(Comp->Bounds.Origin);
+				if (Rest != INDEX_NONE && Rest != MovingFrom && LegalTargets.Contains(Rest)) ThrowTarget = Rest;
+			}
 			BeginGlide(ThrowTarget);
 		}
 		return;
@@ -1461,6 +1664,7 @@ bool AChessBoardActor::TryResumeSavedGame()
 	SelectedSquare = INDEX_NONE;
 	LegalTargets.Reset();
 
+	ApplyEngineChoice(false);
 	UFlameBotWrapper::NewGame();
 	if (Chalkboard) Chalkboard->ClearHistory();
 	RefreshBoardCache();
@@ -1549,7 +1753,7 @@ bool AChessBoardActor::TryResumeSavedGame()
 	else if (UFlameBotWrapper::GetTurn() != PlayerSide())
 	{
 		bBotThinking = true;
-		Bot->MakeBotMoveAsync(BotThinkTimeMs);
+		Bot->MakeBotMoveAsync(BotThinkTimeMs, BotMaxDepth);
 	}
 	UpdateStatus();
 
@@ -1577,6 +1781,12 @@ AChessBoardActor::FUndoState AChessBoardActor::CaptureUndoState() const
 
 void AChessBoardActor::UndoMove()
 {
+	if (NetState.bBroadcast)
+	{
+		if (HasAuthority()) HostUndoPly();        // hakem dogrudan geri alir
+		else LocalOffer(EChessOffer::Undo);       // oyuncu hakemden ister
+		return;
+	}
 	if (IsNetGame())
 	{
 		LocalOffer(EChessOffer::Undo);
@@ -1635,6 +1845,7 @@ void AChessBoardActor::SpawnTrayPiece(EFlameChessPiece Piece, EFlameChessSide Si
 
 void AChessBoardActor::PlaySfx(USoundBase* Sound, const FVector& Location, float Volume, float Pitch) const
 {
+	AChessDemoDirector::LogSfx(Sound, Volume, Pitch);
 	if (!bSoundEnabled || !Sound) return;
 	UGameplayStatics::PlaySoundAtLocation(this, Sound, Location, Volume, Pitch);
 }
@@ -1777,6 +1988,65 @@ void AChessBoardActor::HandleBotMove(FFlameMove Move)
 	RefreshSquareVisuals();
 	UpdateStatus();
 	if (bGameOver) ClearSavedGame(); else SaveGameProgress();
+	if (bEnginePending) ApplyEngineChoice(true); // dusunurken istenen motor degisikligi
+}
+
+bool AChessBoardActor::DemoPieceBounds(const FString& Square, FBox& Out) const
+{
+	const FChessPieceVis* Vis = Pieces.Find(IndexFromName(Square));
+	if (!Vis || !Vis->Comp) return false;
+	Out = Vis->Comp->Bounds.GetBox();
+	return true;
+}
+
+FVector AChessBoardActor::DemoSquare(const FString& Square) const
+{
+	return GetActorTransform().TransformPosition(SquareLocation(IndexFromName(Square)));
+}
+
+void AChessBoardActor::DemoBotMove(const FString& Uci)
+{
+	if (IsNetGame() || Uci.Len() < 4) return;
+	FFlameMove Move = UFlameBotWrapper::MakePlayerMove(Uci.Left(2), Uci.Mid(2, 2));
+	if (!Move.bIsValid) UE_LOG(LogTemp, Error, TEXT("[Demo] bot hamlesi gecersiz: %s"), *Uci);
+	HandleBotMove(Move);
+}
+
+void AChessBoardActor::DemoSetup(const TArray<FString>& Uci)
+{
+	if (IsNetGame()) return;
+	bBotThinking = false; // bekletilen bot hamlesi yok sayilir
+	StartNewGameAs(true);
+	for (int32 i = 0; i < Uci.Num(); ++i) ExecuteMove(Uci[i], false, false);
+	SyncPieces(false);
+	RebuildTray();
+	RefreshSquareVisuals();
+	UpdateStatus();
+}
+
+void AChessBoardActor::DemoLoadFen(const FString& Fen)
+{
+	if (IsNetGame()) return;
+	bBotThinking = false; // bekletilen bot hamlesi yok sayilir
+	DebugLoadPosition(Fen);
+}
+
+bool AChessBoardActor::DemoNetMove(const FString& Uci)
+{
+	if (!IsNetGame() || Uci.Len() < 4) return false;
+	return TryPlayerMove(IndexFromName(Uci.Left(2)), IndexFromName(Uci.Mid(2, 2)));
+}
+
+void AChessBoardActor::DemoRequest(int32 Offer)
+{
+	LocalOffer(static_cast<EChessOffer>(Offer));
+}
+
+bool AChessBoardActor::DemoPromoLocation(int32 Index, FVector& Out) const
+{
+	if (!PromoChoices.IsValidIndex(Index) || !PromoChoices[Index]) return false;
+	Out = PromoChoices[Index]->Bounds.Origin;
+	return true;
 }
 
 bool AChessBoardActor::ResolveSquare(const UPrimitiveComponent* Comp, int32& OutFile, int32& OutRank) const
@@ -1820,6 +2090,7 @@ void AChessBoardActor::Tick(float DeltaSeconds)
 	}
 
 	TickMotion(DeltaSeconds);
+	TickClock();
 	TickTestHarness(DeltaSeconds);
 
 	// Terfi secenekleri yavasca doner.
@@ -1881,6 +2152,8 @@ void AChessBoardActor::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& Out
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(AChessBoardActor, NetState);
+	DOREPLIFETIME(AChessBoardActor, Clock);
+	DOREPLIFETIME(AChessBoardActor, MatchInfo);
 }
 
 UChessNetSubsystem* AChessBoardActor::GetNet() const
@@ -2001,6 +2274,7 @@ void AChessBoardActor::RebuildFromLog(const TArray<FString>& Log)
 	RemoteHeldComp.Reset();
 	RemoteHeldSquare = INDEX_NONE;
 
+	ApplyEngineChoice(false);
 	UFlameBotWrapper::NewGame();
 	if (Chalkboard) Chalkboard->ClearHistory();
 	RefreshBoardCache();
@@ -2042,7 +2316,21 @@ void AChessBoardActor::ApplyNetState()
 #if !UE_BUILD_SHIPPING
 	UE_LOG(LogTemp, Log, TEXT("[NetTime] apply n=%d t=%.4f"), NetState.Moves.Num(), FPlatformTime::Seconds());
 #endif
-	const bool bWhiteNow = bServer ? NetState.bHostWhite : !NetState.bHostWhite;
+	bool bWhiteNow = bServer ? NetState.bHostWhite : !NetState.bHostWhite;
+	if (NetState.bBroadcast)
+	{
+		// Yayin modu: taraf koltuktan gelir (ilk baglanan Beyaz). Host oynamaz, etiketler Beyaz'a bakar.
+		if (bServer)
+		{
+			bWhiteNow = true;
+		}
+		else
+		{
+			const AChessVRPawn* LocalPawn = GetLocalChessPawn();
+			const uint8 Seat = LocalPawn ? LocalPawn->GetSeat() : 0;
+			bWhiteNow = (Seat == 0) ? bPlayerWhite : (Seat == 1);
+		}
+	}
 	if (bWhiteNow != bPlayerWhite)
 	{
 		bPlayerWhite = bWhiteNow;
@@ -2086,26 +2374,63 @@ void AChessBoardActor::ApplyNetState()
 		}
 	}
 
+	if (NetState.bBroadcast && !bServer && bGameOver && LastGameState == EFlameGameState::Checkmate)
+	{
+		// Koltuk sonradan geldiyse mat metni yeniden yazilir (kazanan oyuncunun kendisine gore).
+		GameOverText = (UFlameBotWrapper::GetTurn() == PlayerSide()) ? TEXT("Şah mat\nRakip kazandı") : TEXT("Şah mat\nTebrikler, kazandın!");
+	}
+
 	if (NetState.Result != 0)
 	{
 		bGameOver = true;
 		if (NetState.Result == 3)
 		{
-			GameOverText = TEXT("Berabere\n(anlasma)");
+			GameOverText = TEXT("Berabere\nAnlaşma");
+		}
+		else if (NetState.Result == 6)
+		{
+			GameOverText = TEXT("Süre bitti\nBerabere, yalnız şah kaldı");
+		}
+		else if (IsSpectatorHost())
+		{
+			GameOverText = NeutralGameOverText();
+		}
+		else if (NetState.Result == 4 || NetState.Result == 5)
+		{
+			const bool bIWon = (NetState.Result == 4) == bPlayerWhite;
+			GameOverText = bIWon ? TEXT("Süre bitti\nKazandın!") : TEXT("Süre bitti\nRakip kazandı");
 		}
 		else
 		{
 			const bool bIWon = (NetState.Result == 1) == bPlayerWhite;
-			GameOverText = bIWon ? TEXT("Rakip teslim oldu\nKazandin!") : TEXT("Teslim oldun\nRakip kazandi");
+			GameOverText = bIWon ? TEXT("Rakip pes etti\nKazandın!") : TEXT("Pes ettin\nRakip kazandı");
 		}
 	}
 
 	RefreshSquareVisuals();
 	UpdateStatus();
+	UpdateClockDisplay();
+}
+
+FString AChessBoardActor::NeutralGameOverText() const
+{
+	// Yayin hostu icin tarafsiz sonuc metni (Result: 1 Beyaz kazandi, 2 Siyah kazandi, 3 berabere).
+	switch (NetState.Result)
+	{
+	case 1:  return TEXT("Beyaz kazandı\nRakip pes etti");
+	case 2:  return TEXT("Siyah kazandı\nRakip pes etti");
+	case 3:  return TEXT("Berabere\nAnlaşma");
+	case 4:  return TEXT("Beyaz kazandı\nSüre bitti");
+	case 5:  return TEXT("Siyah kazandı\nSüre bitti");
+	case 6:  return TEXT("Berabere\nSüre bitti, yalnız şah");
+	default: return FString();
+	}
 }
 
 bool AChessBoardActor::CanLocalPlayerMove() const
 {
+	if (IsSpectatorHost()) return false; // yayin hostu oynamaz
+	if (NetState.bBroadcast && Clock.IsEnabled() && !Clock.bRunning) return false; // saat durmusken hamle yok
 	return NetState.bOpponentPresent
 		&& NetState.Result == 0
 		&& !bGameOver
@@ -2115,6 +2440,7 @@ bool AChessBoardActor::CanLocalPlayerMove() const
 
 bool AChessBoardActor::IsOfferIncoming() const
 {
+	if (NetState.bBroadcast) return false; // yayin modunda teklifleri rakip degil host cevaplar
 	return NetState.Offer != EChessOffer::None && NetState.bOfferByWhite != bPlayerWhite;
 }
 
@@ -2122,9 +2448,9 @@ FString AChessBoardActor::OfferText(EChessOffer Offer) const
 {
 	switch (Offer)
 	{
-	case EChessOffer::Undo:    return TEXT("Rakip son hamleyi\ngeri almak istiyor");
-	case EChessOffer::NewGame: return TEXT("Rakip yeni oyun\nistiyor");
-	case EChessOffer::Draw:    return TEXT("Rakip beraberlik\nteklif ediyor");
+	case EChessOffer::Undo:    return TEXT("Geri alma isteği\nRakip son hamleyi geri almak istiyor");
+	case EChessOffer::NewGame: return TEXT("Yeni oyun isteği\nRakip yeni oyun istiyor");
+	case EChessOffer::Draw:    return TEXT("Beraberlik teklifi\nRakip beraberlik istiyor");
 	default:                   return FString();
 	}
 }
@@ -2184,29 +2510,85 @@ bool AChessBoardActor::ServerHandleMove(const FString& Uci, bool bByWhite)
 	if (NetState.Result != 0 || bGameOver || !NetState.bOpponentPresent) return false;
 	const bool bWhiteTurn = UFlameBotWrapper::GetTurn() == EFlameChessSide::White;
 	if (bWhiteTurn != bByWhite) return false;
+	const bool bTimed = NetState.bBroadcast && Clock.IsEnabled();
+	if (bTimed)
+	{
+		TickClock(); // hamle gelmeden once sureyi isle (bittiyse sonuc yazilir)
+		if (!Clock.bRunning) return false;
+	}
 
 	if (!ExecuteMove(Uci, false, true)) return false;
+	if (bTimed)
+	{
+		ClockLeftMs[bByWhite ? 0 : 1] += Clock.IncrementSec * 1000.0;
+		if (bGameOver) Clock.bRunning = false; // mat / pat / beraberlik
+		PushClock();
+	}
 
 	NetState.Moves.Add(Uci);
-	NetState.Offer = EChessOffer::None; // hamle yapilinca bekleyen teklif duser
+	// Hamle yapilinca bekleyen teklif duser. Yayin modunda pes istegi hakem karar verene dek kalir;
+	// geri alma istegi de rakibin hamlesiyle dusmez, isteyenin yeni hamlesiyle ya da oyun bitince duser.
+	const bool bKeepOffer = NetState.bBroadcast && (NetState.Offer == EChessOffer::Resign
+		|| (NetState.Offer == EChessOffer::Undo && NetState.bOfferByWhite != bByWhite && !bGameOver));
+	if (!bKeepOffer) NetState.Offer = EChessOffer::None;
 	ForceNetUpdate();
 	PendingFrom = PendingTo = INDEX_NONE;
 	UpdateStatus();
 	return true;
 }
 
+bool AChessBoardActor::IsRefereeRequest(EChessOffer Offer)
+{
+	return Offer == EChessOffer::Undo || Offer == EChessOffer::Draw || Offer == EChessOffer::Resign;
+}
+
+const TCHAR* AChessBoardActor::RefereeRequestText(EChessOffer Offer)
+{
+	switch (Offer)
+	{
+	case EChessOffer::Undo:   return TEXT("hamlesini geri almak istiyor");
+	case EChessOffer::Resign: return TEXT("pes etmek istiyor");
+	default:                  return TEXT("beraberlik istiyor");
+	}
+}
+
+bool AChessBoardActor::HasOwnMove(bool bWhite) const
+{
+	return NetState.Moves.Num() > (bWhite ? 0 : 1);
+}
+
+void AChessBoardActor::PopLastMoveOf(bool bWhite)
+{
+	// Isteyenin son hamlesi (ve ondan sonra rakibin yaptigi) geri alinir.
+	while (NetState.Moves.Num() > 0)
+	{
+		const bool bLastByWhite = ((NetState.Moves.Num() - 1) % 2 == 0);
+		NetState.Moves.Pop();
+		if (bLastByWhite == bWhite) break;
+	}
+}
+
 void AChessBoardActor::ServerHandleOffer(EChessOffer Offer, bool bByWhite)
 {
 	if (!HasAuthority() || Offer == EChessOffer::None) return;
 
+	if (NetState.bBroadcast)
+	{
+		// Yayin modu: oyuncular geri alma / beraberlik / pes istegi iletebilir; host klavyeden karar verir.
+		if (!IsRefereeRequest(Offer)) return;
+		if (NetState.Result != 0 || bGameOver || !NetState.bOpponentPresent) return;
+		if (NetState.Offer != EChessOffer::None) return; // bekleyen istek varken yenisi alinmaz
+		if (Offer == EChessOffer::Undo && !HasOwnMove(bByWhite)) return;
+		NetState.Offer = Offer;
+		NetState.bOfferByWhite = bByWhite;
+		ForceNetUpdate();
+		ApplyNetState();
+		return;
+	}
+
 	if (Offer == EChessOffer::Undo)
 	{
-		bool bHasOwnMove = false;
-		for (int32 i = 0; i < NetState.Moves.Num(); ++i)
-		{
-			if ((i % 2 == 0) == bByWhite) { bHasOwnMove = true; break; }
-		}
-		if (!bHasOwnMove) return;
+		if (!HasOwnMove(bByWhite)) return;
 	}
 	if (Offer == EChessOffer::Draw && (NetState.Result != 0 || bGameOver)) return;
 
@@ -2226,6 +2608,7 @@ void AChessBoardActor::ServerHandleOffer(EChessOffer Offer, bool bByWhite)
 void AChessBoardActor::ServerHandleOfferResponse(bool bAccept, bool bByWhite)
 {
 	if (!HasAuthority() || NetState.Offer == EChessOffer::None) return;
+	if (NetState.bBroadcast) return; // yayin modunda sadece HostResolveRequest
 	if (bByWhite == NetState.bOfferByWhite) return; // kendi teklifine cevap verilemez
 
 	const EChessOffer Offer = NetState.Offer;
@@ -2237,13 +2620,7 @@ void AChessBoardActor::ServerHandleOfferResponse(bool bAccept, bool bByWhite)
 		switch (Offer)
 		{
 		case EChessOffer::Undo:
-			// Isteyenin son hamlesi (ve ondan sonra rakibin yaptigi) geri alinir.
-			while (NetState.Moves.Num() > 0)
-			{
-				const bool bLastByWhite = ((NetState.Moves.Num() - 1) % 2 == 0);
-				NetState.Moves.Pop();
-				if (bLastByWhite == bRequesterWhite) break;
-			}
+			PopLastMoveOf(bRequesterWhite);
 			NetState.Result = 0;
 			++NetState.Epoch;
 			break;
@@ -2270,6 +2647,7 @@ void AChessBoardActor::ServerHandleOfferResponse(bool bAccept, bool bByWhite)
 void AChessBoardActor::ServerHandleResign(bool bByWhite)
 {
 	if (!HasAuthority() || NetState.Result != 0 || bGameOver) return;
+	if (NetState.bBroadcast) return; // yayin modunda pes istegi ServerHandleOffer(Resign) ile iletilir
 	NetState.Result = bByWhite ? 2 : 1;
 	NetState.Offer = EChessOffer::None;
 	ForceNetUpdate();
@@ -2286,9 +2664,414 @@ void AChessBoardActor::SetOpponentPresent(bool bPresent)
 	if (HasActorBegunPlay()) ApplyNetState();
 }
 
+void AChessBoardActor::SetSeatMask(uint8 Mask)
+{
+	if (!HasAuthority()) return;
+	NetState.SeatMask = Mask;
+	NetState.bOpponentPresent = (Mask == 3); // iki koltuk da dolu = oyun baslayabilir
+	if (Mask != 3 && Clock.bRunning)
+	{
+		TickClock();
+		Clock.bRunning = false; // bir oyuncu koptu: saat durur
+		PushClock();
+	}
+	if (Mask != 3)
+	{
+		NetState.Offer = EChessOffer::None;
+		SetRemoteHeldPiece(INDEX_NONE, FTransform::Identity);
+	}
+	ForceNetUpdate();
+	if (HasActorBegunPlay()) ApplyNetState();
+}
+
+void AChessBoardActor::NotifySeatChanged()
+{
+	if (!HasActorBegunPlay())
+	{
+		bPendingNetApply = true;
+		return;
+	}
+	ApplyNetState();
+}
+
+void AChessBoardActor::HostNewGame(bool bSwapColors)
+{
+	if (!HasAuthority() || !NetState.bBroadcast) return;
+	CommitScore();
+	if (bSwapColors)
+	{
+		Swap(MatchInfo.WhiteName, MatchInfo.BlackName);
+		Swap(MatchInfo.WhiteHalfPoints, MatchInfo.BlackHalfPoints);
+		PushMatchInfo();
+		// Rovans: iki oyuncunun koltuklari (renkleri) yer degistirir.
+		for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+		{
+			const APlayerController* PC = It->Get();
+			AChessVRPawn* P = PC ? Cast<AChessVRPawn>(PC->GetPawn()) : nullptr;
+			if (!P) continue;
+			if (P->GetSeat() == 1) P->SetSeat(2);
+			else if (P->GetSeat() == 2) P->SetSeat(1);
+		}
+	}
+	NetState.Moves.Reset();
+	NetState.Result = 0;
+	NetState.Offer = EChessOffer::None;
+	++NetState.Epoch;
+	RebuildFromLog(NetState.Moves);
+	ResetClock();
+	ForceNetUpdate();
+	ApplyNetState();
+}
+
+void AChessBoardActor::HostUndoPly()
+{
+	if (!HasAuthority() || !NetState.bBroadcast || NetState.Moves.Num() == 0) return;
+	TickClock();
+	Clock.bRunning = false; // geri al: hakem devam ettirir (sure geri sarilmaz)
+	PushClock();
+	NetState.Moves.Pop();
+	NetState.Result = 0;
+	NetState.Offer = EChessOffer::None;
+	++NetState.Epoch;
+	RebuildFromLog(NetState.Moves);
+	ForceNetUpdate();
+	ApplyNetState();
+}
+
+void AChessBoardActor::HostResolveRequest(bool bAccept)
+{
+	if (!HasAuthority() || !NetState.bBroadcast || NetState.Offer == EChessOffer::None) return;
+	const EChessOffer Offer = NetState.Offer;
+	const bool bRequesterWhite = NetState.bOfferByWhite;
+	NetState.Offer = EChessOffer::None;
+	if (bAccept)
+	{
+		if (Offer == EChessOffer::Draw) NetState.Result = 3;
+		else if (Offer == EChessOffer::Resign) NetState.Result = bRequesterWhite ? 2 : 1; // pes eden kaybeder
+		TickClock();
+		Clock.bRunning = false; // geri almada da durur: hakem devam ettirir (sure geri sarilmaz)
+		PushClock();
+		if (Offer == EChessOffer::Undo)
+		{
+			PopLastMoveOf(bRequesterWhite);
+			NetState.Result = 0;
+			++NetState.Epoch;
+			RebuildFromLog(NetState.Moves);
+		}
+	}
+	ForceNetUpdate();
+	ApplyNetState();
+}
+
+// ---------------- Satranc saati (yayin modu) ----------------
+
+FString AChessBoardActor::FormatClock(int32 Ms)
+{
+	const int32 Sec = FMath::DivideAndRoundUp(FMath::Max(Ms, 0), 1000);
+	return FString::Printf(TEXT("%02d:%02d"), Sec / 60, Sec % 60);
+}
+
+void AChessBoardActor::LoadClockSettings()
+{
+	if (!GConfig) return;
+	int32 V = 0;
+	if (GConfig->GetInt(TEXT("FlameBotBroadcast"), TEXT("BaseSec"), V, GGameUserSettingsIni)) Clock.BaseSec = FMath::Clamp(V, 0, 180 * 60);
+	if (GConfig->GetInt(TEXT("FlameBotBroadcast"), TEXT("IncrementSec"), V, GGameUserSettingsIni)) Clock.IncrementSec = FMath::Clamp(V, 0, 60);
+}
+
+void AChessBoardActor::SaveClockSettings() const
+{
+	if (!GConfig) return;
+	GConfig->SetInt(TEXT("FlameBotBroadcast"), TEXT("BaseSec"), Clock.BaseSec, GGameUserSettingsIni);
+	GConfig->SetInt(TEXT("FlameBotBroadcast"), TEXT("IncrementSec"), Clock.IncrementSec, GGameUserSettingsIni);
+	GConfig->Flush(false, GGameUserSettingsIni);
+}
+
+void AChessBoardActor::ResetClock()
+{
+	ClockLeftMs[0] = ClockLeftMs[1] = Clock.BaseSec * 1000.0;
+	Clock.bRunning = false;
+	Clock.bStarted = false;
+	PushClock();
+}
+
+void AChessBoardActor::PushClock()
+{
+	if (!HasAuthority()) return;
+	Clock.WhiteMs = FMath::CeilToInt32(ClockLeftMs[0]);
+	Clock.BlackMs = FMath::CeilToInt32(ClockLeftMs[1]);
+	ForceNetUpdate();
+	OnRep_Clock(); // host ekrani
+}
+
+void AChessBoardActor::TickClock()
+{
+	if (!HasAuthority() || !NetState.bBroadcast || !Clock.bRunning) return;
+	// Duvar saati: kare suresi kirpilmasindan (takilma, arka plan pencere) etkilenmez.
+	const double Now = FPlatformTime::Seconds();
+	const double Elapsed = (Now - ClockStamp) * 1000.0;
+	ClockStamp = Now;
+	if (bGameOver || NetState.Result != 0)
+	{
+		Clock.bRunning = false;
+		PushClock();
+		return;
+	}
+
+	const bool bWhiteTurn = UFlameBotWrapper::GetTurn() == EFlameChessSide::White;
+	double& Left = ClockLeftMs[bWhiteTurn ? 0 : 1];
+	Left = FMath::Max(Left - Elapsed, 0.0);
+	if (Left <= 0.0)
+	{
+		// Suresi biten kaybeder; rakipte yalniz sah kaldiysa berabere (FIDE 6.9).
+		const EFlameChessSide Other = bWhiteTurn ? EFlameChessSide::Black : EFlameChessSide::White;
+		bool bOtherHasMaterial = false;
+		for (const FFlameSquareInfo& Info : BoardCache)
+		{
+			if (Info.Side == Other && Info.Piece != EFlameChessPiece::Empty && Info.Piece != EFlameChessPiece::King) bOtherHasMaterial = true;
+		}
+		NetState.Result = !bOtherHasMaterial ? 6 : (bWhiteTurn ? 5 : 4);
+		NetState.Offer = EChessOffer::None;
+		Clock.bRunning = false;
+		PushClock();
+		ApplyNetState();
+		return;
+	}
+
+	// Yalnizca gorunen saniye degisince gonder.
+	const int32 ShownMs = bWhiteTurn ? Clock.WhiteMs : Clock.BlackMs;
+	if (FormatClock(ShownMs) != FormatClock(FMath::CeilToInt32(Left))) PushClock();
+}
+
+void AChessBoardActor::HostToggleClock()
+{
+	if (!HasAuthority() || !NetState.bBroadcast || !Clock.IsEnabled()) return;
+	if (Clock.bRunning)
+	{
+		TickClock();
+		Clock.bRunning = false;
+	}
+	else
+	{
+		if (bGameOver || NetState.Result != 0 || !NetState.bOpponentPresent) return;
+		const bool bWhiteTurn = UFlameBotWrapper::GetTurn() == EFlameChessSide::White;
+		if (ClockLeftMs[bWhiteTurn ? 0 : 1] <= 0.0) return; // once sure eklenmeli
+		Clock.bRunning = true;
+		Clock.bStarted = true;
+		ClockStamp = FPlatformTime::Seconds();
+	}
+	PushClock();
+}
+
+void AChessBoardActor::HostAdjustBaseSeconds(int32 DeltaSec)
+{
+	if (!HasAuthority() || !NetState.bBroadcast || Clock.bStarted) return;
+	Clock.BaseSec = FMath::Clamp(Clock.BaseSec + DeltaSec, 0, 180 * 60);
+	SaveClockSettings();
+	ResetClock();
+}
+
+void AChessBoardActor::HostAdjustIncrement(int32 DeltaSec)
+{
+	if (!HasAuthority() || !NetState.bBroadcast || Clock.bStarted) return;
+	Clock.IncrementSec = FMath::Clamp(Clock.IncrementSec + DeltaSec, 0, 60);
+	SaveClockSettings();
+	PushClock();
+}
+
+void AChessBoardActor::HostAdjustPlayerTime(bool bWhite, int32 DeltaSec)
+{
+	if (!HasAuthority() || !NetState.bBroadcast || !Clock.IsEnabled()) return;
+	TickClock();
+	double& Left = ClockLeftMs[bWhite ? 0 : 1];
+	Left = FMath::Clamp(Left + DeltaSec * 1000.0, 0.0, 999.0 * 60.0 * 1000.0);
+	PushClock();
+}
+
+void AChessBoardActor::OnRep_Clock()
+{
+	if (!HasActorBegunPlay()) return;
+	if (Clock.bRunning != bShownClockRunning || Clock.bStarted != bShownClockStarted)
+	{
+		bShownClockRunning = Clock.bRunning;
+		bShownClockStarted = Clock.bStarted;
+		UpdateStatus(); // "duraklatildi" / "hakem baslatacak" metni
+	}
+	UpdateClockDisplay();
+}
+
+void AChessBoardActor::GetPlates(FChessPlate& White, FChessPlate& Black) const
+{
+	const bool bWhiteTurn = UFlameBotWrapper::GetTurn() == EFlameChessSide::White;
+	const bool bClock = NetState.bBroadcast && Clock.IsEnabled();
+	const bool bPlaying = !bGameOver && (!IsNetGame() || NetState.bOpponentPresent);
+	for (int32 s = 0; s < 2; ++s)
+	{
+		const bool bWhite = s == 0;
+		FChessPlate& P = bWhite ? White : Black;
+		P = FChessPlate();
+		P.Side = bWhite ? TEXT("Beyaz") : TEXT("Siyah");
+		P.bTurn = bPlaying && bWhite == bWhiteTurn;
+		if (NetState.bBroadcast)
+		{
+			P.Name = bWhite ? MatchInfo.WhiteName : MatchInfo.BlackName;
+			if (bClock)
+			{
+				const int32 Ms = bWhite ? Clock.WhiteMs : Clock.BlackMs;
+				P.Value = FormatClock(Ms);
+				P.bLow = Ms <= ChessUi::LowClockMs;
+			}
+		}
+		else if (bWhite == bPlayerWhite) P.Value = TEXT("Sen");
+		else P.Value = IsNetGame() ? FString(TEXT("Rakip")) : UFlameBotWrapper::GetBackendName();
+	}
+}
+
+bool AChessBoardActor::GetResultInfo(int32& Winner, FString& Reason) const
+{
+	Winner = 0;
+	Reason.Reset();
+	switch (NetState.Result)
+	{
+	case 1: Winner = 1; Reason = TEXT("Rakip pes etti"); return true;
+	case 2: Winner = 2; Reason = TEXT("Rakip pes etti"); return true;
+	case 3: Reason = TEXT("Anlaşmalı beraberlik"); return true;
+	case 4: Winner = 1; Reason = TEXT("Süre bitti"); return true;
+	case 5: Winner = 2; Reason = TEXT("Süre bitti"); return true;
+	case 6: Reason = TEXT("Süre bitti, yalnız şah kaldı"); return true;
+	default: break;
+	}
+	if (!bGameOver) return false;
+	if (LastGameState == EFlameGameState::Checkmate)
+	{
+		Winner = UFlameBotWrapper::GetTurn() == EFlameChessSide::White ? 2 : 1; // sirasi olan mat oldu
+		Reason = TEXT("Şah mat");
+	}
+	else if (LastGameState == EFlameGameState::Stalemate) Reason = TEXT("Pat");
+	else Reason = DrawReason;
+	return true;
+}
+
+FString AChessBoardActor::GetScoreText() const
+{
+	auto Points = [](int32 Half) { return FString::Printf(TEXT("%d%s"), Half / 2, (Half % 2) ? TEXT(",5") : TEXT("")); };
+	// Biten ama henuz islenmemis oyun da sayilir; sonuc kartiyla ayni skor gorunur.
+	int32 Winner = 0;
+	FString Reason;
+	const bool bPending = GetResultInfo(Winner, Reason);
+	const int32 W = MatchInfo.WhiteHalfPoints + (bPending ? (Winner == 1 ? 2 : (Winner == 0 ? 1 : 0)) : 0);
+	const int32 B = MatchInfo.BlackHalfPoints + (bPending ? (Winner == 2 ? 2 : (Winner == 0 ? 1 : 0)) : 0);
+	return Points(W) + TEXT(" – ") + Points(B);
+}
+
+void AChessBoardActor::HostSetPlayerName(bool bWhite, const FString& Name)
+{
+	if (!HasAuthority() || !NetState.bBroadcast) return;
+	(bWhite ? MatchInfo.WhiteName : MatchInfo.BlackName) = Name.TrimStartAndEnd().Left(16);
+	PushMatchInfo();
+}
+
+void AChessBoardActor::HostResetScore()
+{
+	if (!HasAuthority() || !NetState.bBroadcast) return;
+	MatchInfo.WhiteHalfPoints = MatchInfo.BlackHalfPoints = 0;
+	PushMatchInfo();
+}
+
+void AChessBoardActor::CommitScore()
+{
+	int32 Winner = 0;
+	FString Reason;
+	if (!GetResultInfo(Winner, Reason)) return;
+	MatchInfo.WhiteHalfPoints += Winner == 1 ? 2 : (Winner == 0 ? 1 : 0);
+	MatchInfo.BlackHalfPoints += Winner == 2 ? 2 : (Winner == 0 ? 1 : 0);
+	PushMatchInfo();
+}
+
+void AChessBoardActor::PushMatchInfo()
+{
+	if (GConfig)
+	{
+		GConfig->SetString(TEXT("FlameBotBroadcast"), TEXT("WhiteName"), *MatchInfo.WhiteName, GGameUserSettingsIni);
+		GConfig->SetString(TEXT("FlameBotBroadcast"), TEXT("BlackName"), *MatchInfo.BlackName, GGameUserSettingsIni);
+		GConfig->Flush(false, GGameUserSettingsIni);
+	}
+	ForceNetUpdate();
+	OnRep_MatchInfo();
+}
+
+void AChessBoardActor::OnRep_MatchInfo()
+{
+	if (HasActorBegunPlay()) UpdateClockDisplay();
+}
+
+void AChessBoardActor::UpdateClockDisplay()
+{
+	FChessPlate Plates[2];
+	GetPlates(Plates[0], Plates[1]);
+	if (Chalkboard) Chalkboard->SetPlates(Plates[0], Plates[1]);
+
+	const bool bAir = NetState.bBroadcast && Clock.IsEnabled() && !HasAuthority(); // yayin hostunda saatler katmanda
+	int32 Winner = 0;
+	FString Reason;
+	const bool bResult = bAir && GetResultInfo(Winner, Reason);
+	for (UPrimitiveComponent* C : { (UPrimitiveComponent*)AirClockOpponent, (UPrimitiveComponent*)AirClockSelf, (UPrimitiveComponent*)AirNameOpponent,
+		(UPrimitiveComponent*)AirNameSelf, (UPrimitiveComponent*)AirClockBack, (UPrimitiveComponent*)AirPlateOpponent, (UPrimitiveComponent*)AirPlateSelf })
+	{
+		if (C) C->SetVisibility(bAir);
+	}
+	if (AirResult) AirResult->SetVisibility(bResult);
+	if (AirResultBack) AirResultBack->SetVisibility(bResult);
+	if (!bAir || !AirClockSelf || !AirClockOpponent || !AirClockBack || !AirPlateSelf || !AirPlateOpponent) return;
+
+	// Oyuncunun karsi kenarinda, ona donuk: ustte rakip, altta kendisi.
+	const float Far = (bPlayerWhite ? 1.f : -1.f) * SquareSize * 4.6f;
+	const FRotator Facing(0.f, bPlayerWhite ? 180.f : 0.f, 0.f);
+	const FVector Base(Far, 0.f, 0.f);
+	// X: okuyana dogru, U: okuyanin sagi, Z: yukari.
+	auto At = [&](float X, float U, float Z) { return Base + Facing.RotateVector(FVector(X, -U, 0.f)) + FVector(0.f, 0.f, Z); };
+	auto Slab = [this](UStaticMeshComponent* M, UMaterialInterface* Mat)
+	{
+		if (!M->GetStaticMesh()) M->SetStaticMesh(CubeMesh);
+		if (Mat) M->SetMaterial(0, Mat);
+	};
+	auto Write = [&](UTextRenderComponent* T, const FString& Text, float Size, float MaxWidth, const FColor& Color, const FVector& Loc)
+	{
+		if (!T) return;
+		if (UiFont) T->SetFont(UiFont);
+		if (UiTextMat) T->SetTextMaterial(UiTextMat);
+		T->SetRelativeLocationAndRotation(Loc, Facing);
+		T->SetTextRenderColor(ChessUi::ForText(Color));
+		AChessChalkboard::FitText(T, Text, Size, MaxWidth);
+	};
+
+	Slab(AirClockBack, UiWood);
+	AirClockBack->SetRelativeLocationAndRotation(At(-3.f, 0.f, 202.f), Facing);
+	for (int32 i = 0; i < 2; ++i) // 0: rakip (ust), 1: kendisi (alt)
+	{
+		const FChessPlate& P = Plates[(i == 0) == bPlayerWhite ? 1 : 0];
+		const float Z = i == 0 ? 237.f : 167.f;
+		UStaticMeshComponent* Plate = i == 0 ? AirPlateOpponent : AirPlateSelf;
+		Slab(Plate, P.bTurn ? (P.bLow ? UiFlag : UiBrass) : UiDeep);
+		Plate->SetRelativeLocationAndRotation(At(0.f, 0.f, Z), Facing);
+		const FColor Ink = (P.bTurn && !P.bLow) ? ChessUi::Ink : ((P.bLow && !P.bTurn) ? ChessUi::Bad : ChessUi::Chalk);
+		const FString Who = !P.Name.IsEmpty() ? P.Name : FString(i == 0 ? TEXT("Rakip") : TEXT("Sen"));
+		Write(i == 0 ? AirNameOpponent : AirNameSelf, Who, 36.f, 156.f, Ink, At(1.6f, -138.f, Z));
+		Write(i == 0 ? AirClockOpponent : AirClockSelf, P.Value, 48.f, 120.f, Ink, At(1.6f, 140.f, Z));
+	}
+	if (bResult)
+	{
+		const FString Head = Winner == 0 ? FString(TEXT("Berabere")) : FString(Winner == 1 ? TEXT("Beyaz kazandı") : TEXT("Siyah kazandı"));
+		Slab(AirResultBack, UiDeep);
+		AirResultBack->SetRelativeLocationAndRotation(At(0.f, 0.f, 308.f), Facing);
+		Write(AirResult, Head + TEXT(" · ") + Reason, 36.f, 356.f, ChessUi::Chalk, At(1.6f, 0.f, 308.f));
+	}
+}
+
 void AChessBoardActor::LocalOffer(EChessOffer Offer)
 {
 	if (!IsNetGame()) return;
+	if (NetState.bBroadcast && !IsRefereeRequest(Offer)) return; // digerlerini sadece hakem yonetir
 	if (HasAuthority())
 	{
 		ServerHandleOffer(Offer, bPlayerWhite);
@@ -2315,6 +3098,11 @@ void AChessBoardActor::LocalRespond(bool bAccept)
 void AChessBoardActor::LocalResign()
 {
 	if (!IsNetGame() || bGameOver) return;
+	if (NetState.bBroadcast)
+	{
+		LocalOffer(EChessOffer::Resign); // yayin modunda pes de hakem onayina gider
+		return;
+	}
 	if (HasAuthority())
 	{
 		ServerHandleResign(bPlayerWhite);
@@ -2328,6 +3116,7 @@ void AChessBoardActor::LocalResign()
 void AChessBoardActor::HandlePvpAction(int32 Action)
 {
 	if (!IsNetGame()) return;
+	if (NetState.bBroadcast && Action != 2 && Action != 3) return; // yayin modunda sadece beraberlik / pes istenebilir
 	switch (Action)
 	{
 	case 1: LocalOffer(EChessOffer::NewGame); break;
@@ -2429,6 +3218,31 @@ void AChessBoardActor::TickTestHarness(float DeltaSeconds)
 		if (Path.IsEmpty()) return;
 		TestCmdPath = Path;
 	}
+
+	// "frames <etiket> <saniye>": kare sureleri. Olcum sirasinda dosya okuma/yazma yapilmaz.
+	static struct { FString Label; double End = 0.0, Last = 0.0; TArray<float> Ms, Game, Render; } GFrames;
+	if (GFrames.End > 0.0)
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (GFrames.Last > 0.0)
+		{
+			GFrames.Ms.Add((Now - GFrames.Last) * 1000.0);
+			GFrames.Game.Add(FPlatformTime::ToMilliseconds(GGameThreadTime));
+			GFrames.Render.Add(FPlatformTime::ToMilliseconds(GRenderThreadTime));
+		}
+		GFrames.Last = Now;
+		if (Now < GFrames.End) return;
+		GFrames.End = 0.0;
+		TArray<float> S = GFrames.Ms;
+		S.Sort();
+		auto Mean = [](const TArray<float>& A) { double T = 0.0; for (float X : A) T += X; return A.Num() ? T / A.Num() : 0.0; };
+		auto Pct = [&S](double P) { return S.Num() ? S[FMath::Min(S.Num() - 1, FMath::FloorToInt32(S.Num() * P))] : 0.f; };
+		int32 Late = 0;
+		for (float X : S) if (X > Pct(0.5) * 1.5f) ++Late;
+		const FString Line = FString::Printf(TEXT("FRAMES %s;kare=%d;ort_ms=%.2f;ortanca_ms=%.2f;p99_ms=%.2f;en_uzun_ms=%.2f;gec=%d;oyun_ms=%.2f;cizim_ms=%.2f\n"),
+			*GFrames.Label, S.Num(), Mean(S), Pct(0.5), Pct(0.99), S.Num() ? S.Last() : 0.f, Late, Mean(GFrames.Game), Mean(GFrames.Render));
+		FFileHelper::SaveStringToFile(Line, *(TestCmdPath + TEXT(".frames")), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM, &IFileManager::Get(), FILEWRITE_Append);
+	}
 	TestTimer += DeltaSeconds;
 	if (TestTimer < 0.5f) return;
 	TestTimer = 0.f;
@@ -2451,6 +3265,40 @@ void AChessBoardActor::TickTestHarness(float DeltaSeconds)
 			else if (Cmd == TEXT("pvp")) HandlePvpAction(Arg(1));
 			else if (Cmd == TEXT("undo")) UndoMove();
 			else if (Cmd == TEXT("newgame")) StartNewGame();
+			else if (Cmd == TEXT("rematch")) HostNewGame(true);             // yayin hostu: renkler degisir
+			else if (Cmd == TEXT("accept")) HostResolveRequest(true);       // yayin hostu: beraberlik / pes istegini kabul
+			else if (Cmd == TEXT("decline")) HostResolveRequest(false);     // yayin hostu: reddet
+			else if (Cmd == TEXT("offer")) LocalOffer(static_cast<EChessOffer>(Arg(1))); // 1 geri al, 2 yeni oyun, 3 beraberlik, 4 pes
+			else if (Cmd == TEXT("resign")) LocalResign();
+			else if (Cmd == TEXT("clock")) HostToggleClock();
+			else if (Cmd == TEXT("pname") && Tok.Num() > 1) HostSetPlayerName(Arg(1) != 0, Lines[TestCmdsDone].Mid(Lines[TestCmdsDone].Find(Tok[1]) + Tok[1].Len())); // 1=beyaz, ad
+			else if (Cmd == TEXT("resetscore")) HostResetScore();
+			else if (Cmd == TEXT("hostmenu")) { if (AChessVRPawn* P = GetLocalChessPawn()) P->ToggleRefereeMenu(); }
+			else if (Cmd == TEXT("time")) HostAdjustBaseSeconds(Arg(1) - Clock.BaseSec);   // oyuncu basi sure (sn)
+			else if (Cmd == TEXT("inc")) HostAdjustIncrement(Arg(1) - Clock.IncrementSec); // ek sure (sn)
+			else if (Cmd == TEXT("addtime")) HostAdjustPlayerTime(Arg(1) != 0, Arg(2));    // 1=beyaz, sn
+			else if (Cmd == TEXT("throw")) DebugThrow(Arg(1), Arg(2), FVector(Arg(3), Arg(4), Arg(5)));
+			else if (Cmd == TEXT("setthrow")) bThrowEnabled = Arg(1) != 0;
+			else if (Cmd == TEXT("engine")) { DesiredEngine = Arg(1) != 0 ? 1 : 0; ApplyEngineChoice(true); } // 0 Ignis, 1 FlameBot
+			else if (Cmd == TEXT("botdepth")) BotMaxDepth = FMath::Clamp(Arg(1), 1, 64);
+			else if (Cmd == TEXT("botms")) BotThinkTimeMs = FMath::Clamp(Arg(1), 10, 60000);
+			else if (Cmd == TEXT("xcheck")) UFlameBotWrapper::DevStartCrossCheck(TestCmdPath + TEXT(".xcheck"), Arg(1) > 0 ? Arg(1) : 100, Arg(2));
+			else if (Cmd == TEXT("depth")) UFlameBotWrapper::DevStartDepth(TestCmdPath + TEXT(".depth"), Arg(1) == 0, Arg(2) > 0 ? Arg(2) : 3000); // 0 Ignis, 1 FlameBot; ms siniri
+			else if (Cmd == TEXT("frames") && Tok.Num() > 1)
+			{
+				GFrames.Label = Tok[1]; GFrames.Last = 0.0; GFrames.Ms.Reset(); GFrames.Game.Reset(); GFrames.Render.Reset();
+				GFrames.End = FPlatformTime::Seconds() + (Arg(2) > 0 ? Arg(2) : 10);
+				++GTestCmdsDone;
+				return; // sonraki komutlar olcumden sonra islenir
+			}
+			else if (Cmd == TEXT("match")) UFlameBotWrapper::DevStartMatch(TestCmdPath + TEXT(".match"), Arg(1) > 0 ? Arg(1) : 200, Arg(2) > 0 ? Arg(2) : 64, Arg(3) > 0 ? Arg(3) : 8);
+			else if (Cmd == TEXT("tracegame")) // tracegame <dizin> <ms> <derinlik> <beyaz hamleleri | ?>
+			{
+				TArray<FString> W(Tok);
+				W.RemoveAt(0, FMath::Min(4, W.Num()));
+				const FString Dir = Tok.IsValidIndex(1) ? Tok[1] : FString();
+				FFileHelper::SaveStringToFile(UFlameBotWrapper::DevTraceGame(FString::Join(W, TEXT(" ")), Dir, Arg(2), Arg(3)), *(Dir / TEXT("game.txt")));
+			}
 			else if (Cmd == TEXT("chalk") && Chalkboard) { const bool bOk = Chalkboard->DebugPressId(Arg(1)); UE_LOG(LogTemp, Log, TEXT("[ChessTest] chalk %d -> %d (sayfa %d)"), Arg(1), bOk ? 1 : 0, Chalkboard->DebugGetPage()); }
 			else if (Cmd == TEXT("promo")) TrySelectPromotion(PromoChoices.IsValidIndex(Arg(1)) ? PromoChoices[Arg(1)].Get() : nullptr);
 			else if (Cmd == TEXT("panelcam") && Chalkboard)
@@ -2467,7 +3315,18 @@ void AChessBoardActor::TickTestHarness(float DeltaSeconds)
 					}
 				}
 			}
-			else if (Cmd == TEXT("shot") && Tok.Num() > 1) FScreenshotRequest::RequestScreenshot(Tok[1], false, false);
+			else if (Cmd == TEXT("eyecam"))
+			{
+				// Oyuncunun goz hizasindan karsiya bakis (havadaki saat icin ekran goruntusu).
+				APawn* P = UGameplayStatics::GetPlayerPawn(this, 0);
+				if (UCameraComponent* Cam = P ? P->FindComponentByClass<UCameraComponent>() : nullptr)
+				{
+					const float Side = bPlayerWhite ? -1.f : 1.f;
+					Cam->SetWorldLocationAndRotation(GetActorLocation() + FVector(Side * 620.f, 0.f, 200.f), FRotator(-6.f, bPlayerWhite ? 0.f : 180.f, 0.f));
+					Cam->SetFieldOfView(90.f);
+				}
+			}
+			else if (Cmd == TEXT("shot") && Tok.Num() > 1) FScreenshotRequest::RequestScreenshot(Tok[1], true, false);
 			else if (Cmd == TEXT("fen")) DebugLoadPosition(Lines[TestCmdsDone].Mid(4).TrimStartAndEnd());
 			else if (Cmd == TEXT("halfmove")) HalfmoveClock = Arg(1);
 			else if (Cmd == TEXT("exec"))
@@ -2490,7 +3349,16 @@ void AChessBoardActor::TickTestHarness(float DeltaSeconds)
 	Out += FString::Printf(TEXT("net epoch=%d present=%d result=%d offer=%d offerByWhite=%d hostWhite=%d netmoves=%d\n"),
 		NetState.Epoch, NetState.bOpponentPresent ? 1 : 0, NetState.Result, (int32)NetState.Offer, NetState.bOfferByWhite ? 1 : 0,
 		NetState.bHostWhite ? 1 : 0, NetState.Moves.Num());
+	{
+		const AChessVRPawn* SeatPawn = GetLocalChessPawn();
+		Out += FString::Printf(TEXT("broadcast=%d seatMask=%d localSeat=%d spectator=%d\n"), NetState.bBroadcast ? 1 : 0, NetState.SeatMask,
+			SeatPawn ? SeatPawn->GetSeat() : -1, IsSpectatorHost() ? 1 : 0);
+	}
+	Out += FString::Printf(TEXT("clock w=%d b=%d base=%d inc=%d run=%d started=%d throw=%d\n"), Clock.WhiteMs, Clock.BlackMs,
+		Clock.BaseSec, Clock.IncrementSec, Clock.bRunning ? 1 : 0, Clock.bStarted ? 1 : 0, bThrowEnabled ? 1 : 0);
+	Out += FString::Printf(TEXT("bot engine=%s want=%d depth=%d ms=%d pending=%d thinking=%d\n"), *UFlameBotWrapper::GetBackendName(), DesiredEngine, BotMaxDepth, BotThinkTimeMs, bEnginePending ? 1 : 0, bBotThinking ? 1 : 0);
 	Out += FString::Printf(TEXT("captured=%d pieces=%d remoteHeld=%d\n"), CapturedComps.Num() + PendingDestroy.Num(), Pieces.Num(), RemoteHeldSquare);
+	Out += FString::Printf(TEXT("match w='%s' b='%s' score=%s\n"), *MatchInfo.WhiteName, *MatchInfo.BlackName, *GetScoreText());
 	Out += FString::Printf(TEXT("status=%s\n"), *DebugLastStatus.Replace(TEXT("\n"), TEXT(" | ")));
 	if (const APawn* P = UGameplayStatics::GetPlayerPawn(this, 0))
 	{

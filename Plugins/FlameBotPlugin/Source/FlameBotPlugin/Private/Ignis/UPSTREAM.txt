@@ -1,0 +1,17 @@
+Ignis chess engine (superroket169/Ignis)
+Source : https://github.com/superroket169/Ignis  (commit 6cb2077, 2026-10-06)
+Author : superroket169. Used here with the author's permission.
+Status : this folder is a patched copy. The upstream repository is not modified.
+Not included: main.cpp, uci.cpp, CMakeLists.txt, matches/
+
+Patches (apart from no. 10, search and rules behave as upstream):
+ 1. time.h -> IgnisTimer.h, and the class is now Ignis::Time (it clashed with the standard <time.h> and with the global Time class of the FlameBot engine).
+ 2. __builtin_ctzll / __builtin_popcountll -> Ignis::ctz64 / popcount64 (std::countr_zero / std::popcount), because MSVC has no __builtin functions.
+ 3. The "info depth ..." output (std::cout) and the init messages (std::cerr) are removed. A failed init sets a flag instead of calling exit(1), and Ignis::Init() returns false.
+ 4. Engine: std::atomic<bool> stop flag (requestStop / clearStop), read by checkTime().
+ 5. Engine: the transposition table size is a constructor parameter (default 1<<20), clearTables() added, not copyable.
+ 6. Ignis::Init(): one-time table setup with std::call_once (called from the main thread).
+ 7. Unreal warnings: getValidMoves parameter side -> sideToMove in bitboard.cpp (it shadowed a member), unsigned unary minus -> (~x + 1) in magicboard.cpp.
+ 8. Include guard in types.h: TYPES_H -> IGNIS_TYPES_H.
+ 9. Engine::trace: optional search recording (SearchTrace). With or without it, the chosen move and the node count are the same.
+10. Mate scores in search.cpp use the distance from the root (ply) instead of the remaining depth, and the table stores the distance from the position. The engine used to prefer a distant mate over a near one (mate-in-1 test: 75/100 -> 100/100).

@@ -1,7 +1,9 @@
-#include "ChessVRPawn.h"
+﻿#include "ChessVRPawn.h"
 
 #include "ChessBoardActor.h"
+#include "ChessBroadcastHUD.h"
 #include "ChessChalkboard.h"
+#include "ChessDemoDirector.h"
 #include "Camera/CameraComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/Engine.h"
@@ -150,6 +152,33 @@ void AChessVRPawn::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLife
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME_CONDITION(AChessVRPawn, RepPose, COND_SkipOwner);
+	DOREPLIFETIME(AChessVRPawn, Seat);
+}
+
+void AChessVRPawn::OnRep_Seat()
+{
+	// Koltuk (renk) degisti: tahta tarafi yeniden uygulanir (rovans ya da ilk atama).
+	if (AChessBoardActor* Board = GetBoard()) Board->NotifySeatChanged();
+}
+
+bool AChessVRPawn::ResolveNetSide(bool& bOutWhite)
+{
+	AChessBoardActor* Board = GetBoard();
+	if (!Board) return false;
+	if (Board->IsBroadcast())
+	{
+		if (Seat == 0) return false; // koltuk atanmamis (izleyici): hamle / istek yok
+		bOutWhite = (Seat == 1);
+		return true;
+	}
+	bOutWhite = !Board->GetHostWhite();
+	return true;
+}
+
+bool AChessVRPawn::IsBroadcastHostLocal()
+{
+	AChessBoardActor* Board = GetBoard();
+	return Board && Board->IsSpectatorHost() && IsLocallyControlled();
 }
 
 void AChessVRPawn::SetOwnHandModelsVisible(bool bVisible)
@@ -189,6 +218,12 @@ void AChessVRPawn::LocalInit()
 	{
 		XR->SetTrackingOrigin(EHMDTrackingOrigin::LocalFloor);
 	}
+	else if (AChessDemoDirector::IsActive() && !IsBroadcastHostLocal())
+	{
+		// Tanitim videosu: gozluk yolu calisir, pozlar yonetmenden gelir.
+		bUseHMD = true;
+		Camera->bLockToHmd = false;
+	}
 	else
 	{
 		// PC testi: fare imleci acik; Tab ile tahta / kara tahta gorunumu arasinda gecilir.
@@ -210,7 +245,17 @@ void AChessVRPawn::LocalInit()
 	// Tarafi uygula (ag oyunu ya da kayitli Siyah oyun).
 	if (AChessBoardActor* Board = GetBoard())
 	{
-		if (Board->IsNetGame() || !Board->IsPlayerWhite()) ApplyPlayerSide(Board->IsPlayerWhite());
+		if (Board->IsBroadcast()) Board->NotifySeatChanged(); // koltuk bu pawn'a atandiysa taraf hemen uygulanir
+		if (IsBroadcastHostLocal())
+		{
+			// Yayin hostu: oynamaz, sabit ustten gorunum.
+			ApplyDesktopView();
+			if (GEngine) GEngine->RemoveOnScreenDebugMessage(1001); // seyirci ekraninda tus yazisi yok; tuslar M menusunde
+		}
+		else if (Board->IsNetGame() || !Board->IsPlayerWhite())
+		{
+			ApplyPlayerSide(Board->IsPlayerWhite());
+		}
 	}
 }
 
@@ -227,6 +272,7 @@ void AChessVRPawn::ApplySettings(const FChessSettings& NewSettings)
 void AChessVRPawn::ApplyPlayerSide(bool bPlayerIsWhite)
 {
 	if (!IsLocallyControlled()) return;
+	if (IsBroadcastHostLocal()) return; // yayin hostunun tarafi yok
 	if (!bUseHMD)
 	{
 		// PC: tahtanin ilgili kenarina gec, ustten bak.
@@ -265,10 +311,30 @@ void AChessVRPawn::ApplyDesktopView()
 		}
 	}
 
+	if (IsBroadcastHostLocal())
+	{
+		// Yayin gorunumu: tahtanin tam ustunden, Beyaz altta. Bilgi paneli HUD'da cizilir.
+		SetActorLocationAndRotation(FVector::ZeroVector, FRotator::ZeroRotator);
+		Camera->SetRelativeLocation(FVector(BroadcastCameraOffset.X, BroadcastCameraOffset.Y, BroadcastCameraHeight));
+		Camera->SetRelativeRotation(FRotator(-90.f, 0.f, 0.f));
+		Camera->SetFieldOfView(90.f);
+		// Proje +1 stop pozlama veriyor; tepeden bakista beyaz taslar patliyor.
+		Camera->PostProcessSettings.bOverride_AutoExposureBias = true;
+		Camera->PostProcessSettings.AutoExposureBias = 0.f;
+		return;
+	}
+
 	// Tahta gorunumu: ustten, tum tahta + kara tahtanin kenari gorunur.
 	Camera->SetRelativeLocation(FVector(0.f, 0.f, DesktopCameraHeight));
 	Camera->SetRelativeRotation(FRotator(DesktopCameraPitch, 0.f, 0.f));
 	Camera->SetFieldOfView(100.f);
+}
+
+void AChessVRPawn::SetBroadcastFraming(const FVector& CameraLocal)
+{
+	BroadcastCameraOffset = FVector2D(CameraLocal.X, CameraLocal.Y);
+	BroadcastCameraHeight = CameraLocal.Z;
+	ApplyDesktopView();
 }
 
 void AChessVRPawn::ToggleDesktopView()
@@ -615,7 +681,7 @@ void AChessVRPawn::Tick(float DeltaSeconds)
 	if (!bLocalInitDone) LocalInit();
 
 	AChessBoardActor* Board = GetBoard();
-	if (Board && Board->IsNetGame()) SendPose(DeltaSeconds);
+	if (Board && Board->IsNetGame() && !Board->IsSpectatorHost()) SendPose(DeltaSeconds); // hakem avatar gondermez
 
 	if (bUseHMD)
 	{
@@ -655,8 +721,31 @@ void AChessVRPawn::Tick(float DeltaSeconds)
 	{
 		int32 File = 0, Rank = 0;
 		if (!GetMouseSquare(File, Rank)) { File = 0; Rank = 0; }
-		Board->HoverSquare(File, Rank);
+		if (!AChessDemoDirector::IsActive()) Board->HoverSquare(File, Rank);
 	}
+}
+
+void AChessVRPawn::DemoSetPose(const FTransform& Head, const FTransform& Left, const FTransform& Right, const FTransform& LeftAimPose, const FTransform& RightAimPose, float Fov, bool bShowHands)
+{
+	if (!bUseHMD) return;
+	Camera->SetWorldLocationAndRotation(Head.GetLocation(), Head.GetRotation());
+	Camera->SetFieldOfView(Fov);
+	LeftController->SetWorldLocationAndRotation(Left.GetLocation(), Left.GetRotation());
+	RightController->SetWorldLocationAndRotation(Right.GetLocation(), Right.GetRotation());
+	LeftAim->SetWorldLocationAndRotation(LeftAimPose.GetLocation(), LeftAimPose.GetRotation());
+	RightAim->SetWorldLocationAndRotation(RightAimPose.GetLocation(), RightAimPose.GetRotation());
+	SetOwnHandModelsVisible(bShowHands);
+}
+
+void AChessVRPawn::DemoGrip(bool bLeft, bool bPressed)
+{
+	UMotionControllerComponent* Hand = bLeft ? LeftController : RightController;
+	if (bPressed) GripPressed(Hand); else GripReleased(Hand);
+}
+
+void AChessVRPawn::DemoTrigger(bool bLeft)
+{
+	if (bLeft) LeftTriggerPressed(); else RightTriggerPressed();
 }
 
 void AChessVRPawn::ClickMouse()
@@ -701,6 +790,56 @@ void AChessVRPawn::NewGamePressed()
 	if (AChessBoardActor* Board = GetBoard()) Board->StartNewGame();
 }
 
+void AChessVRPawn::HostRematchPressed()
+{
+	if (!IsBroadcastHostLocal()) return;
+	if (AChessBoardActor* Board = GetBoard()) Board->HostNewGame(true);
+}
+
+void AChessVRPawn::HostAcceptPressed()
+{
+	if (!IsBroadcastHostLocal()) return;
+	if (AChessBoardActor* Board = GetBoard()) Board->HostResolveRequest(true);
+}
+
+void AChessVRPawn::HostDeclinePressed()
+{
+	if (!IsBroadcastHostLocal()) return;
+	if (AChessBoardActor* Board = GetBoard()) Board->HostResolveRequest(false);
+}
+
+AChessBoardActor* AChessVRPawn::HostBoard()
+{
+	return IsBroadcastHostLocal() ? GetBoard() : nullptr;
+}
+
+void AChessVRPawn::HostClockToggle() { if (AChessBoardActor* B = HostBoard()) B->HostToggleClock(); }
+void AChessVRPawn::HostBaseUp()      { if (AChessBoardActor* B = HostBoard()) B->HostAdjustBaseSeconds(60); }
+void AChessVRPawn::HostBaseDown()    { if (AChessBoardActor* B = HostBoard()) B->HostAdjustBaseSeconds(-60); }
+void AChessVRPawn::HostIncUp()       { if (AChessBoardActor* B = HostBoard()) B->HostAdjustIncrement(1); }
+void AChessVRPawn::HostIncDown()     { if (AChessBoardActor* B = HostBoard()) B->HostAdjustIncrement(-1); }
+void AChessVRPawn::HostWhiteMinus()  { if (AChessBoardActor* B = HostBoard()) B->HostAdjustPlayerTime(true, -60); }
+void AChessVRPawn::HostWhitePlus()   { if (AChessBoardActor* B = HostBoard()) B->HostAdjustPlayerTime(true, 60); }
+void AChessVRPawn::HostBlackMinus()  { if (AChessBoardActor* B = HostBoard()) B->HostAdjustPlayerTime(false, -60); }
+void AChessVRPawn::HostBlackPlus()   { if (AChessBoardActor* B = HostBoard()) B->HostAdjustPlayerTime(false, 60); }
+
+void AChessVRPawn::ToggleBroadcastHud()
+{
+	if (!IsBroadcastHostLocal()) return;
+	if (const APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		if (AChessBroadcastHUD* Hud = Cast<AChessBroadcastHUD>(PC->GetHUD())) Hud->bShowPanel = !Hud->bShowPanel;
+	}
+}
+
+void AChessVRPawn::ToggleRefereeMenu()
+{
+	if (const APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		if (AChessBroadcastHUD* Hud = Cast<AChessBroadcastHUD>(PC->GetHUD())) Hud->ToggleRefereeMenu();
+	}
+}
+
 void AChessVRPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 {
 	Super::SetupPlayerInputComponent(PlayerInputComponent);
@@ -728,6 +867,25 @@ void AChessVRPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputCompone
 	PlayerInputComponent->BindKey(EKeys::OculusTouch_Left_Y_Click, IE_Pressed, this, &AChessVRPawn::UndoPressed);
 	PlayerInputComponent->BindKey(EKeys::U, IE_Pressed, this, &AChessVRPawn::UndoPressed);
 
+	// Yayin hostu (hakem): R rovans, K kabul, X reddet, H bilgi paneli. N / U yukaridaki ortak tuslar (host'ta onaysiz uygulanir).
+	PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &AChessVRPawn::HostRematchPressed);
+	PlayerInputComponent->BindKey(EKeys::K, IE_Pressed, this, &AChessVRPawn::HostAcceptPressed);
+	PlayerInputComponent->BindKey(EKeys::X, IE_Pressed, this, &AChessVRPawn::HostDeclinePressed);
+	PlayerInputComponent->BindKey(EKeys::H, IE_Pressed, this, &AChessVRPawn::ToggleBroadcastHud);
+
+	PlayerInputComponent->BindKey(EKeys::M, IE_Pressed, this, &AChessVRPawn::ToggleRefereeMenu);
+
+	// Yayin hostu satranc saati: Bosluk baslat/duraklat, oklar sure / ek sure, 1-2 Beyaz, 3-4 Siyah (-/+ 1 dk).
+	PlayerInputComponent->BindKey(EKeys::SpaceBar, IE_Pressed, this, &AChessVRPawn::HostClockToggle);
+	PlayerInputComponent->BindKey(EKeys::Up, IE_Pressed, this, &AChessVRPawn::HostBaseUp);
+	PlayerInputComponent->BindKey(EKeys::Down, IE_Pressed, this, &AChessVRPawn::HostBaseDown);
+	PlayerInputComponent->BindKey(EKeys::Right, IE_Pressed, this, &AChessVRPawn::HostIncUp);
+	PlayerInputComponent->BindKey(EKeys::Left, IE_Pressed, this, &AChessVRPawn::HostIncDown);
+	PlayerInputComponent->BindKey(EKeys::One, IE_Pressed, this, &AChessVRPawn::HostWhiteMinus);
+	PlayerInputComponent->BindKey(EKeys::Two, IE_Pressed, this, &AChessVRPawn::HostWhitePlus);
+	PlayerInputComponent->BindKey(EKeys::Three, IE_Pressed, this, &AChessVRPawn::HostBlackMinus);
+	PlayerInputComponent->BindKey(EKeys::Four, IE_Pressed, this, &AChessVRPawn::HostBlackPlus);
+
 	// PC testi: gorunum degistir
 	PlayerInputComponent->BindKey(EKeys::Tab, IE_Pressed, this, &AChessVRPawn::ToggleDesktopView);
 
@@ -742,7 +900,8 @@ void AChessVRPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputCompone
 void AChessVRPawn::ServerSubmitMove_Implementation(const FString& Uci)
 {
 	AChessBoardActor* Board = GetBoard();
-	if (!Board || !Board->ServerHandleMove(Uci, !Board->GetHostWhite()))
+	bool bWhite = false;
+	if (!Board || !ResolveNetSide(bWhite) || !Board->ServerHandleMove(Uci, bWhite))
 	{
 		ClientMoveRejected();
 	}
@@ -750,18 +909,27 @@ void AChessVRPawn::ServerSubmitMove_Implementation(const FString& Uci)
 
 void AChessVRPawn::ServerOffer_Implementation(uint8 Offer)
 {
-	if (Offer < 1 || Offer > 3) return;
-	if (AChessBoardActor* Board = GetBoard()) Board->ServerHandleOffer(static_cast<EChessOffer>(Offer), !Board->GetHostWhite());
+	AChessBoardActor* Board = GetBoard();
+	bool bWhite = false;
+	if (!Board || !ResolveNetSide(bWhite)) return;
+	if (Offer < 1 || Offer > (Board->IsBroadcast() ? 4 : 3)) return; // 4 (pes) sadece yayin modunda
+	Board->ServerHandleOffer(static_cast<EChessOffer>(Offer), bWhite);
 }
 
 void AChessVRPawn::ServerRespond_Implementation(bool bAccept)
 {
-	if (AChessBoardActor* Board = GetBoard()) Board->ServerHandleOfferResponse(bAccept, !Board->GetHostWhite());
+	AChessBoardActor* Board = GetBoard();
+	bool bWhite = false;
+	if (!Board || Board->IsBroadcast() || !ResolveNetSide(bWhite)) return; // yayin modunda cevabi sadece host verir
+	Board->ServerHandleOfferResponse(bAccept, bWhite);
 }
 
 void AChessVRPawn::ServerResign_Implementation()
 {
-	if (AChessBoardActor* Board = GetBoard()) Board->ServerHandleResign(!Board->GetHostWhite());
+	AChessBoardActor* Board = GetBoard();
+	bool bWhite = false;
+	if (!Board || Board->IsBroadcast() || !ResolveNetSide(bWhite)) return; // yayin modunda pes istegi ServerOffer ile gelir
+	Board->ServerHandleResign(bWhite);
 }
 
 void AChessVRPawn::ClientMoveRejected_Implementation()
@@ -884,8 +1052,9 @@ void AChessVRPawn::UpdateRemoteAvatar(float DeltaSeconds)
 		}
 		Board->SetRemoteHeldPiece(RepPose.HeldSquare, SmoothHeld);
 	}
-	else if (LastRemoteHeld >= 0)
+	else if (LastRemoteHeld >= 0 && (Board->GetRemoteHeldSquare() == LastRemoteHeld || Board->GetRemoteHeldSquare() == INDEX_NONE))
 	{
+		// Iki uzak oyuncu varken baskasinin tuttugu tasi birakma.
 		Board->SetRemoteHeldPiece(INDEX_NONE, FTransform::Identity);
 	}
 	LastRemoteHeld = RepPose.HeldSquare;

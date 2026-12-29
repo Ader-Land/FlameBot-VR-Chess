@@ -1,9 +1,10 @@
-#pragma once
+﻿#pragma once
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "FlameBotTypes.h"
 #include "ChessChalkboard.h"
+#include "ChessUiStyle.h"
 #include "ChessBoardActor.generated.h"
 
 class UStaticMeshComponent;
@@ -40,9 +41,10 @@ UENUM()
 enum class EChessOffer : uint8
 {
 	None = 0,
-	Undo = 1,      // son hamleyi geri al
+	Undo = 1,      // son hamleyi geri al (yayin modunda hakem onaylar)
 	NewGame = 2,   // ayni rakiple yeni oyun
-	Draw = 3       // beraberlik
+	Draw = 3,      // beraberlik
+	Resign = 4     // yayin modunda: oyuncu pes etmek istiyor (hakem onaylar)
 };
 
 /** Ag oyununda yetkili (host) durum: tum cihazlar tahtayi bu hamle listesinden kurar. */
@@ -65,6 +67,42 @@ struct FChessNetState
 
 	UPROPERTY() EChessOffer Offer = EChessOffer::None;
 	UPROPERTY() bool bOfferByWhite = false;
+
+	/** Yayin modu: host (PC) oynamaz, iki oyuncu da istemcidir. Kararlari (geri al, rovans...) host verir. */
+	UPROPERTY() bool bBroadcast = false;
+
+	/** Yayin modu: bit0 Beyaz koltuk dolu, bit1 Siyah koltuk dolu. */
+	UPROPERTY() uint8 SeatMask = 0;
+};
+
+/** Yayin modu satranc saati (host isletir). Hamle listesinden ayri replike edilir: her saniye tahtayi yeniden uygulamamak icin. */
+USTRUCT()
+struct FChessClock
+{
+	GENERATED_BODY()
+
+	UPROPERTY() int32 WhiteMs = 600000;
+	UPROPERTY() int32 BlackMs = 600000;
+	/** Oyuncu basi sure (sn); 0 = saatsiz. */
+	UPROPERTY() int32 BaseSec = 600;
+	/** Her hamleden sonra eklenen sure (sn). */
+	UPROPERTY() int32 IncrementSec = 0;
+	UPROPERTY() bool bRunning = false;
+	/** Bu oyunda saat en az bir kez baslatildi. */
+	UPROPERTY() bool bStarted = false;
+
+	bool IsEnabled() const { return BaseSec > 0; }
+};
+
+/** Yayin modu: oyuncu adlari ve mac skoru (yarim puan). Renge gore tutulur; rovansta birlikte yer degistirir. */
+USTRUCT()
+struct FChessMatchInfo
+{
+	GENERATED_BODY()
+	UPROPERTY() FString WhiteName;
+	UPROPERTY() FString BlackName;
+	UPROPERTY() int32 WhiteHalfPoints = 0;
+	UPROPERTY() int32 BlackHalfPoints = 0;
 };
 
 UCLASS()
@@ -91,11 +129,90 @@ public:
 	/** Host: hamleyi dogrula ve uygula (bByWhite: hamleyi yapan oyuncunun rengi). Gecersizse false. */
 	bool ServerHandleMove(const FString& Uci, bool bByWhite);
 	void ServerHandleOffer(EChessOffer Offer, bool bByWhite);
+	/** Yayin modunda oyuncunun hakeme iletebildigi istekler: geri alma, beraberlik, pes. */
+	static bool IsRefereeRequest(EChessOffer Offer);
+	/** "Beyaz ..." devami: istegin ekranda gorunen metni. */
+	static const TCHAR* RefereeRequestText(EChessOffer Offer);
 	void ServerHandleOfferResponse(bool bAccept, bool bByWhite);
 	void ServerHandleResign(bool bByWhite);
 
 	/** Host: ikinci oyuncu geldi / gitti (GameMode bildirir). */
 	void SetOpponentPresent(bool bPresent);
+
+	// ---------------- Yayin modu (PC host hakem / izleyici, iki gozluk istemci) ----------------
+
+	/** Yayin modu acik mi (host bayragi istemcilere replike edilir). */
+	bool IsBroadcast() const { return NetState.bBroadcast; }
+
+	/** Bu cihaz yayin hostu: oynamaz, sadece izler ve kararlari verir. */
+	bool IsSpectatorHost() const { return NetState.bBroadcast && HasAuthority(); }
+
+	const FChessNetState& GetNetState() const { return NetState; }
+
+	// --- Tanitim videosu (yalniz -ChessDemo) ---
+	bool DemoPieceBounds(const FString& Square, FBox& Out) const;
+	FVector DemoSquare(const FString& Square) const;
+	/** Motorun ilk kosuda sectigi hamleyi, senaryonun istedigi anda tahtaya uygular. */
+	void DemoBotMove(const FString& Uci);
+	/** Hamle listesiyle konumu kurar (bot dusunmez). */
+	void DemoSetup(const TArray<FString>& Uci);
+	/** true: oyuncu hamlesinden sonra bot aranmaz, DemoBotMove beklenir. */
+	bool bDemoHoldBot = false;
+	void DemoLoadFen(const FString& Fen);
+	/** Ag cekimi: bu cihazin oyuncusu hamleyi eliyle degil dogrudan gonderir (sunucu yine dogrular). */
+	bool DemoNetMove(const FString& Uci);
+	void DemoRequest(int32 Offer); // EChessOffer: 1 geri al, 2 yeni oyun, 3 beraberlik, 4 pes
+	/** Acik terfi seceneginin konumu. */
+	bool DemoPromoLocation(int32 Index, FVector& Out) const;
+
+	/** Host: hangi koltuklar dolu (GameMode bildirir). Mask 3 ise iki oyuncu da hazir. */
+	void SetSeatMask(uint8 Mask);
+
+	/** Istemci: yerel pawn'in koltugu degisti; tahta tarafi yeniden uygulanir. */
+	void NotifySeatChanged();
+
+	/** Host: hamleleri sifirla (bSwapColors: koltuklarin renkleri degisir = rovans). */
+	void HostNewGame(bool bSwapColors);
+
+	/** Host: son hamleyi (tek yarim hamle) geri al. */
+	void HostUndoPly();
+
+	/** Host: bekleyen geri alma / beraberlik / pes istegini kabul et ya da reddet. */
+	void HostResolveRequest(bool bAccept);
+
+	// ---- Satranc saati (yayin modu) ----
+	const FChessClock& GetClock() const { return Clock; }
+	/** "dd:ss" (yukari yuvarlanmis saniye). */
+	static FString FormatClock(int32 Ms);
+	/** Host: baslat / duraklat. */
+	void HostToggleClock();
+	/** Host (oyun baslamadan): oyuncu basi sure / ek sure degistir. */
+	void HostAdjustBaseSeconds(int32 DeltaSec);
+	void HostAdjustIncrement(int32 DeltaSec);
+	/** Host: tek oyuncunun kalan suresine ekle / cikar. */
+	void HostAdjustPlayerTime(bool bWhite, int32 DeltaSec);
+
+	/** Yayin HUD'i icin: son durum satiri ve rengi. */
+	const FString& GetStatusLine() const { return DebugLastStatus; }
+	FColor GetStatusColor() const { return LastStatusColor; }
+	const AChessChalkboard* GetChalkboard() const { return Chalkboard; }
+
+	/** Yayin HUD'i icin: sirada kim (sadece oyun surerken anlamli). */
+	bool IsGameOver() const { return bGameOver; }
+	const FString& GetGameOverText() const { return GameOverText; }
+	int32 GetRemoteHeldSquare() const { return RemoteHeldSquare; }
+
+	// ---- Arayuz verisi (yesil tahta, yayin katmani, havadaki saat) ----
+	const FChessMatchInfo& GetMatchInfo() const { return MatchInfo; }
+	/** Iki saat plakasi: [0] Beyaz, [1] Siyah. */
+	void GetPlates(FChessPlate& White, FChessPlate& Black) const;
+	/** Oyun bittiyse true. Winner: 0 berabere, 1 Beyaz, 2 Siyah. Reason: kisa neden. */
+	bool GetResultInfo(int32& Winner, FString& Reason) const;
+	/** "1,5 – 0,5" (Beyaz – Siyah). */
+	FString GetScoreText() const;
+	/** Host: oyuncu adi (en fazla 16 karakter, cihazda saklanir). */
+	void HostSetPlayerName(bool bWhite, const FString& Name);
+	void HostResetScore();
 
 	/** Istemci: host hamleyi reddetti; tas eski yerine doner. */
 	void OnMoveRejected();
@@ -117,6 +234,10 @@ public:
 	/** Botun bir hamle icin dusunme suresi (ms). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
 	int32 BotThinkTimeMs = 1000;
+
+	/** Botun arama derinligi tavani (seviyeye gore). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
+	int32 BotMaxDepth = 6;
 
 	/** Tasin kareler arasi gecis suresi (sn). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Chess")
@@ -273,6 +394,9 @@ private:
 	bool CanLocalPlayerMove() const;
 	bool IsOfferIncoming() const;
 	FString OfferText(EChessOffer Offer) const;
+	bool HasOwnMove(bool bWhite) const;
+	void PopLastMoveOf(bool bWhite);
+	FString NeutralGameOverText() const;
 	void ShowStartupMessage();
 	class AChessVRPawn* GetLocalChessPawn() const;
 	class UChessNetSubsystem* GetNet() const;
@@ -324,6 +448,9 @@ private:
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatBlack;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatLight;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatDark;
+	// Yalniz yayin ekrani: beyaz taslar zeminden ayrilsin diye koyu kare renkleri.
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatBroadcastLight;
+	UPROPERTY() TObjectPtr<UMaterialInterface> MatBroadcastDark;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatFrame;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatHint;
 	UPROPERTY() TObjectPtr<UMaterialInterface> MatSelected;
@@ -369,7 +496,8 @@ private:
 	EPieceMotion MotionState = EPieceMotion::None;
 	TWeakObjectPtr<UStaticMeshComponent> MovingComp;
 	int32 MovingFrom = INDEX_NONE;
-	int32 ThrowTarget = INDEX_NONE;   // firlatilan tasin degdigi ilk OYNANABILIR kare
+	int32 ThrowTarget = INDEX_NONE;   // firlatilan tasin hedefi: ilk dustugu (ya da durdugu) oynanabilir kare
+	bool bThrowLanded = false;
 	float FlightTime = 0.f;
 	float RestTimer = 0.f;
 	int32 GlideDest = INDEX_NONE;
@@ -424,7 +552,16 @@ private:
 
 	// --- Oyuncu tarafi / ayarlar ---
 	bool bPlayerWhite = true;
-	bool bThrowEnabled = true;
+	bool bThrowEnabled = false;
+
+	// --- Bot motoru secimi (aynı anda tek motor) ---
+	int32 DesiredEngine = 0;       // ayarlardan: 0 Ignis, 1 FlameBot
+	bool bEngineReady = false;     // BeginPlay'de motor kurulduktan sonra true
+	bool bEnginePending = false;   // bot dusunurken gelen degisiklik, hamleden sonra uygulanir
+	/** Ag / yayin oyununda her zaman FlameBot kurallari; bota karsi oyunda secilen motor. */
+	EFlameBackend EffectiveEngine() const;
+	/** Etkin motoru gerekirse degistirir. bKeepGame: oyun suruyor, konum yeni motora aktarilir (bot dusunuyorsa ertelenir). */
+	void ApplyEngineChoice(bool bKeepGame);
 	bool bSoundEnabled = true;
 	float CurrentGlideDuration = 0.9f;
 	double LastHitSoundTime = 0.0;
@@ -444,6 +581,52 @@ private:
 	FString TestCmdPath;
 	float TestTimer = 0.f;
 	FString DebugLastStatus;
+	FColor LastStatusColor = FColor(245, 245, 230);
+
+	// --- Satranc saati ---
+	UPROPERTY(ReplicatedUsing=OnRep_Clock)
+	FChessClock Clock;
+	UFUNCTION()
+	void OnRep_Clock();
+	/** Host: gecen sureyi sirasi olandan dus; sure bittiyse sonucu yaz. */
+	void TickClock();
+	/** Host: saati bastan kur (durmus). */
+	void ResetClock();
+	/** Host: degisikligi istemcilere gonder ve ekrani tazele. */
+	void PushClock();
+	void LoadClockSettings();
+	void SaveClockSettings() const;
+	/** Kara tahta basliklari ve (istemcide) havadaki saat yazilari. */
+	void UpdateClockDisplay();
+	UPROPERTY() TObjectPtr<UTextRenderComponent> AirClockOpponent;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> AirClockSelf;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> AirClockBack; // plakalarin arkasindaki cerceve
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> AirPlateOpponent;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> AirPlateSelf;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> AirNameOpponent;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> AirNameSelf;
+	UPROPERTY() TObjectPtr<UTextRenderComponent> AirResult;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> AirResultBack;
+	UPROPERTY() TObjectPtr<class UFont> UiFont;
+	UPROPERTY() TObjectPtr<UMaterialInterface> UiTextMat;
+	UPROPERTY() TObjectPtr<UMaterialInterface> UiDeep;
+	UPROPERTY() TObjectPtr<UMaterialInterface> UiBrass;
+	UPROPERTY() TObjectPtr<UMaterialInterface> UiFlag;
+	UPROPERTY() TObjectPtr<UMaterialInterface> UiWood;
+
+	UPROPERTY(ReplicatedUsing=OnRep_MatchInfo)
+	FChessMatchInfo MatchInfo;
+	UFUNCTION()
+	void OnRep_MatchInfo();
+	void PushMatchInfo();
+	/** Biten oyunu skora isle (hakem yeni oyun baslatirken). */
+	void CommitScore();
+	/** 3 tekrar / 50 hamle / yetersiz materyal nedeni. */
+	FString DrawReason;
+	double ClockLeftMs[2] = { 600000.0, 600000.0 }; // host: [0] Beyaz, [1] Siyah
+	double ClockStamp = 0.0;
+	bool bShownClockRunning = false;
+	bool bShownClockStarted = false;
 
 	// --- Ag oyunu durumu ---
 	UPROPERTY(ReplicatedUsing=OnRep_NetState)

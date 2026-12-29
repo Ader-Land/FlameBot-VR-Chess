@@ -1,5 +1,36 @@
 #include "FlameBotWrapper.h"
-#include "FlameBot_API.h"
+#include "Backend/IChessBackend.h"
+#include "Backend/FlameBackend.h"
+#include "Backend/IgnisBackend.h"
+#include "Backend/BackendDev.h"
+#include "Async/Async.h"
+#include "Misc/FileHelper.h"
+
+// ─── Etkin motor (aynı anda tek örnek) ────────────────────
+using FBackendPtr = TSharedPtr<IChessBackend, ESPMode::ThreadSafe>;
+
+static FCriticalSection GBackendLock;
+static FBackendPtr GBackend;
+static EFlameBackend GBackendId = EFlameBackend::Ignis;
+
+static FBackendPtr CreateBackend(EFlameBackend& InOutId)
+{
+    if (InOutId == EFlameBackend::Ignis)
+    {
+        TSharedPtr<FIgnisBackend, ESPMode::ThreadSafe> Ignis = MakeShared<FIgnisBackend, ESPMode::ThreadSafe>();
+        if (Ignis->IsOk()) return Ignis;
+        UE_LOG(LogTemp, Error, TEXT("FlameBot: Ignis baslatilamadi, FlameBot motoruna donuluyor."));
+        InOutId = EFlameBackend::FlameBot;
+    }
+    return MakeShared<FFlameBackend, ESPMode::ThreadSafe>();
+}
+
+static FBackendPtr Backend()
+{
+    FScopeLock Lock(&GBackendLock);
+    if (!GBackend) GBackend = CreateBackend(GBackendId);
+    return GBackend;
+}
 
 // ─── Yardımcı Fonksiyonlar ────────────────────────────────
 
@@ -90,9 +121,7 @@ static TArray<FFlameSquareInfo> FetchBoardState()
     TArray<FFlameSquareInfo> Result;
     Result.Reserve(64);
 
-    char fenBuf[256] = {};
-    FlameBot_GetFEN(fenBuf, sizeof(fenBuf));
-    FString FEN = FString(UTF8_TO_TCHAR(fenBuf));
+    FString FEN = FString(UTF8_TO_TCHAR(Backend()->GetFEN().c_str()));
 
     // FEN'in piece placement kısmını parse et
     FString PiecePlacement = FEN.Left(FEN.Find(TEXT(" ")));
@@ -135,12 +164,93 @@ static TArray<FFlameSquareInfo> FetchBoardState()
 
 void UFlameBotWrapper::InitEngine()
 {
-    FlameBot_Init();
+    // Motor ilk kullanimda (ya da SetBackend ile) kurulur; burada bir sey ayirmayiz.
 }
 
 void UFlameBotWrapper::NewGame()
 {
-    FlameBot_NewGame();
+    Backend()->NewGame();
+}
+
+// ─── Motor Seçimi ─────────────────────────────────────────
+
+bool UFlameBotWrapper::SetBackend(EFlameBackend Id)
+{
+    FScopeLock Lock(&GBackendLock);
+    if (GBackend && GBackendId == Id) return false;
+    EFlameBackend Actual = Id;
+    FBackendPtr NewBackend = CreateBackend(Actual);
+    GBackend = NewBackend; // eski motor, varsa devam eden aramasi bitince serbest kalir
+    GBackendId = Actual;
+    return true;
+}
+
+EFlameBackend UFlameBotWrapper::GetBackend()
+{
+    Backend();
+    FScopeLock Lock(&GBackendLock);
+    return GBackendId;
+}
+
+FString UFlameBotWrapper::GetBackendName()
+{
+    return FString(UTF8_TO_TCHAR(Backend()->Name()));
+}
+
+void UFlameBotWrapper::ReplayGame(const TArray<FString>& UciMoves, const FString& FallbackFen)
+{
+    FBackendPtr B = Backend();
+    B->NewGame();
+    bool bOk = true;
+    for (const FString& Uci : UciMoves)
+    {
+        if (!B->MakeMove(TCHAR_TO_UTF8(*Uci))) { bOk = false; break; }
+    }
+    if (FallbackFen.IsEmpty()) return;
+
+    // Taş dizilişi ve sıra, beklenen konumla aynı mı? Değilse FEN ile kur.
+    auto Key = [](const FString& Fen)
+    {
+        TArray<FString> P;
+        Fen.ParseIntoArrayWS(P);
+        return P.Num() >= 2 ? P[0] + TEXT(" ") + P[1] : Fen;
+    };
+    if (!bOk || Key(FString(UTF8_TO_TCHAR(B->GetFEN().c_str()))) != Key(FallbackFen))
+    {
+        B->SetPosition(TCHAR_TO_UTF8(*FallbackFen));
+    }
+}
+
+void UFlameBotWrapper::DevStartCrossCheck(const FString& OutPath, int32 Games, int32 Seed)
+{
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [OutPath, Games, Seed]()
+    {
+        const FString Report = FlameBackendDev::RunCrossCheck(Games, Seed);
+        FFileHelper::SaveStringToFile(Report, *OutPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+    });
+}
+
+void UFlameBotWrapper::DevStartDepth(const FString& OutPath, bool bIgnis, int32 LimitMs)
+{
+    // Bot aramasiyla ayni is parcacigi turu: gozlukte oyundaki kosulu olcer.
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [OutPath, bIgnis, LimitMs]()
+    {
+        FlameBackendDev::RunDepth(OutPath, bIgnis, LimitMs);
+    });
+}
+
+void UFlameBotWrapper::DevStartMatch(const FString& OutPath, int32 TimeMs, int32 Depth, int32 Games)
+{
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [OutPath, TimeMs, Depth, Games]()
+    {
+        const FString Report = FlameBackendDev::RunMatch(TimeMs, Depth, Games);
+        FFileHelper::SaveStringToFile(Report, *OutPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+    });
+}
+
+FString UFlameBotWrapper::DevTraceGame(const FString& WhiteMoves, const FString& OutDir, int32 TimeMs, int32 Depth)
+{
+    return FlameBackendDev::RunTraceGame(WhiteMoves, OutDir, TimeMs, Depth);
 }
 
 // ─── Tahta Durumu ─────────────────────────────────────────
@@ -163,14 +273,12 @@ FFlameSquareInfo UFlameBotWrapper::GetSquareInfo(const FString& SquareName)
 
 EFlameChessSide UFlameBotWrapper::GetTurn()
 {
-    char c = FlameBot_GetTurn();
-    return (c == 'w') ? EFlameChessSide::White : EFlameChessSide::Black;
+    return (Backend()->GetTurn() == 'w') ? EFlameChessSide::White : EFlameChessSide::Black;
 }
 
 EFlameGameState UFlameBotWrapper::GetGameState()
 {
-    int32 state = FlameBot_GetGameState();
-    switch (state)
+    switch (Backend()->GetGameState())
     {
     case 1:  return EFlameGameState::Checkmate;
     case 2:  return EFlameGameState::Stalemate;
@@ -180,7 +288,7 @@ EFlameGameState UFlameBotWrapper::GetGameState()
 
 bool UFlameBotWrapper::IsInCheck()
 {
-    return FlameBot_IsInCheck() != 0;
+    return Backend()->IsInCheck();
 }
 
 // ─── Hamle Sistemi ────────────────────────────────────────
@@ -188,29 +296,20 @@ bool UFlameBotWrapper::IsInCheck()
 TArray<FString> UFlameBotWrapper::GetLegalMovesForSquare(const FString& SquareName)
 {
     TArray<FString> Result;
-
-    char buf[512] = {};
-    FlameBot_GetLegalMoves(TCHAR_TO_UTF8(*SquareName), buf, sizeof(buf));
-
-    FString MovesStr = FString(UTF8_TO_TCHAR(buf));
+    const FString MovesStr = FString(UTF8_TO_TCHAR(Backend()->GetLegalMoves(TCHAR_TO_UTF8(*SquareName)).c_str()));
     if (MovesStr.IsEmpty()) return Result;
-
-    TArray<FString> Moves;
-    MovesStr.ParseIntoArray(Moves, TEXT(" "), true);
-    return Moves;
+    MovesStr.ParseIntoArray(Result, TEXT(" "), true);
+    return Result;
 }
 
-FFlameMove UFlameBotWrapper::MakePlayerMove(const FString& FromSquare, 
-                                             const FString& ToSquare)
+FFlameMove UFlameBotWrapper::MakePlayerMove(const FString& FromSquare, const FString& ToSquare)
 {
     FFlameMove Result;
     Result.FromSquare = FromSquare;
     Result.ToSquare = ToSquare;
 
-    FString UCIMove = FromSquare + ToSquare;
-    int32 success = FlameBot_MakeMove(TCHAR_TO_UTF8(*UCIMove));
-
-    if (success == 0)
+    const FString UCIMove = FromSquare + ToSquare;
+    if (!Backend()->MakeMove(TCHAR_TO_UTF8(*UCIMove)))
     {
         Result.bIsValid = false;
         return Result;
@@ -218,15 +317,14 @@ FFlameMove UFlameBotWrapper::MakePlayerMove(const FString& FromSquare,
 
     Result.bIsValid = true;
 
-    // Hamle tipini belirle
-    // Rok kontrolü
-    if (FromSquare == TEXT("e1") && ToSquare == TEXT("g1")) 
+    // Hamle tipini belirle (rok kontrolü)
+    if (FromSquare == TEXT("e1") && ToSquare == TEXT("g1"))
         Result.MoveType = EFlameMoveType::KingsideCastling;
-    else if (FromSquare == TEXT("e1") && ToSquare == TEXT("c1")) 
+    else if (FromSquare == TEXT("e1") && ToSquare == TEXT("c1"))
         Result.MoveType = EFlameMoveType::QueensideCastling;
-    else if (FromSquare == TEXT("e8") && ToSquare == TEXT("g8")) 
+    else if (FromSquare == TEXT("e8") && ToSquare == TEXT("g8"))
         Result.MoveType = EFlameMoveType::KingsideCastling;
-    else if (FromSquare == TEXT("e8") && ToSquare == TEXT("c8")) 
+    else if (FromSquare == TEXT("e8") && ToSquare == TEXT("c8"))
         Result.MoveType = EFlameMoveType::QueensideCastling;
     else
         Result.MoveType = EFlameMoveType::Normal;
@@ -234,69 +332,61 @@ FFlameMove UFlameBotWrapper::MakePlayerMove(const FString& FromSquare,
     return Result;
 }
 
-FFlameMove UFlameBotWrapper::PromotePawn(const FString& FromSquare, 
-                                          const FString& ToSquare, 
-                                          EFlameChessPiece PromoteTo)
+FFlameMove UFlameBotWrapper::PromotePawn(const FString& FromSquare, const FString& ToSquare, EFlameChessPiece PromoteTo)
 {
     FFlameMove Result;
     Result.FromSquare = FromSquare;
     Result.ToSquare = ToSquare;
 
-    char promoChar = PieceToChar(PromoteTo);
-    FString UCIMove = FromSquare + ToSquare + FString::Printf(TEXT("%c"), promoChar);
+    const char promoChar = PieceToChar(PromoteTo);
+    const FString UCIMove = FromSquare + ToSquare + FString::Printf(TEXT("%c"), promoChar);
 
-    int32 success = FlameBot_MakeMove(TCHAR_TO_UTF8(*UCIMove));
-
-    Result.bIsValid = (success != 0);
+    Result.bIsValid = Backend()->MakeMove(TCHAR_TO_UTF8(*UCIMove));
     Result.MoveType = EFlameMoveType::Promotion;
     Result.PromotedTo = PromoteTo;
 
     return Result;
 }
 
-FFlameMove UFlameBotWrapper::MakeBotMove(int32 MoveTimeMs)
+// UCI hamlesini FFlameMove'a çevirir (uygulamadan).
+static FFlameMove BotMoveFromUci(const FString& UCIMove)
 {
     FFlameMove Result;
-
-    char buf[16] = {};
-    FlameBot_GetBestMove(MoveTimeMs, buf, sizeof(buf));
-
-    FString UCIMove = FString(UTF8_TO_TCHAR(buf));
     if (UCIMove.IsEmpty() || UCIMove == TEXT("0000"))
     {
         Result.bIsValid = false;
         return Result;
     }
 
-    // Nereden nereye
     Result.FromSquare = UCIMove.Left(2);
     Result.ToSquare   = UCIMove.Mid(2, 2);
 
-    // Terfi var mı
     if (UCIMove.Len() >= 5)
     {
-        Result.MoveType  = EFlameMoveType::Promotion;
+        Result.MoveType   = EFlameMoveType::Promotion;
         Result.PromotedTo = PromoCharToPiece(UCIMove[4]);
     }
+    else if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("g1"))
+        Result.MoveType = EFlameMoveType::KingsideCastling;
+    else if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("c1"))
+        Result.MoveType = EFlameMoveType::QueensideCastling;
+    else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("g8"))
+        Result.MoveType = EFlameMoveType::KingsideCastling;
+    else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("c8"))
+        Result.MoveType = EFlameMoveType::QueensideCastling;
     else
-    {
-        // Rok kontrolü
-        if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("g1"))
-            Result.MoveType = EFlameMoveType::KingsideCastling;
-        else if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("c1"))
-            Result.MoveType = EFlameMoveType::QueensideCastling;
-        else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("g8"))
-            Result.MoveType = EFlameMoveType::KingsideCastling;
-        else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("c8"))
-            Result.MoveType = EFlameMoveType::QueensideCastling;
-        else
-            Result.MoveType = EFlameMoveType::Normal;
-    }
+        Result.MoveType = EFlameMoveType::Normal;
 
-    // Hamleyi uygula
-    FlameBot_MakeMove(TCHAR_TO_UTF8(*UCIMove));
     Result.bIsValid = true;
+    return Result;
+}
 
+FFlameMove UFlameBotWrapper::MakeBotMove(int32 MoveTimeMs, int32 MaxDepth)
+{
+    FBackendPtr B = Backend();
+    const FString UCIMove = FString(UTF8_TO_TCHAR(B->GetBestMove(MoveTimeMs, MaxDepth).c_str()));
+    FFlameMove Result = BotMoveFromUci(UCIMove);
+    if (Result.bIsValid) B->MakeMove(TCHAR_TO_UTF8(*UCIMove)); // hamleyi uygula
     return Result;
 }
 
@@ -304,61 +394,39 @@ FFlameMove UFlameBotWrapper::MakeBotMove(int32 MoveTimeMs)
 
 FString UFlameBotWrapper::SaveGame()
 {
-    char buf[256] = {};
-    FlameBot_GetFEN(buf, sizeof(buf));
-    return FString(UTF8_TO_TCHAR(buf));
+    return FString(UTF8_TO_TCHAR(Backend()->GetFEN().c_str()));
 }
 
 TArray<FFlameSquareInfo> UFlameBotWrapper::LoadGame(const FString& FEN)
 {
-    FlameBot_SetPosition(TCHAR_TO_UTF8(*FEN));
+    Backend()->SetPosition(TCHAR_TO_UTF8(*FEN));
     return FetchBoardState();
 }
 
-void UFlameBotWrapper::MakeBotMoveAsync(int32 MoveTimeMs)
+void UFlameBotWrapper::MakeBotMoveAsync(int32 MoveTimeMs, int32 MaxDepth)
 {
-    // Parametreleri kopyala, lambda yakalar
-    int32 CapturedTime = MoveTimeMs;
+    // Parametreleri kopyala, lambda yakalar. Etkin motor paylaşımlı işaretçiyle tutulur: arama bitmeden yıkılmaz.
+    const int32 CapturedTime = MoveTimeMs;
+    const int32 CapturedDepth = MaxDepth;
+    FBackendPtr B = Backend();
     UFlameBotWrapper* Self = this;
 
-    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [Self, CapturedTime]()
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [Self, B, CapturedTime, CapturedDepth]()
     {
         // Arka planda bot düşünür
-        char buf[16] = {};
-        FlameBot_GetBestMove(CapturedTime, buf, sizeof(buf));
+        const FString UCIMove = FString(UTF8_TO_TCHAR(B->GetBestMove(CapturedTime, CapturedDepth).c_str()));
 
-        FString UCIMove = FString(UTF8_TO_TCHAR(buf));
-
-        FFlameMove Result;
-
-        if (UCIMove.IsEmpty() || UCIMove == TEXT("0000"))
+        FFlameMove Result = BotMoveFromUci(UCIMove);
+        if (Result.bIsValid)
         {
-            Result.bIsValid = false;
-        }
-        else
-        {
-            Result.FromSquare = UCIMove.Left(2);
-            Result.ToSquare   = UCIMove.Mid(2, 2);
-
-            if (UCIMove.Len() >= 5)
+            bool bStillActive;
             {
-                Result.MoveType   = EFlameMoveType::Promotion;
-                Result.PromotedTo = PromoCharToPiece(UCIMove[4]);
+                FScopeLock Lock(&GBackendLock);
+                bStillActive = (GBackend == B);
             }
-            else if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("g1"))
-                Result.MoveType = EFlameMoveType::KingsideCastling;
-            else if (Result.FromSquare == TEXT("e1") && Result.ToSquare == TEXT("c1"))
-                Result.MoveType = EFlameMoveType::QueensideCastling;
-            else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("g8"))
-                Result.MoveType = EFlameMoveType::KingsideCastling;
-            else if (Result.FromSquare == TEXT("e8") && Result.ToSquare == TEXT("c8"))
-                Result.MoveType = EFlameMoveType::QueensideCastling;
-            else
-                Result.MoveType = EFlameMoveType::Normal;
-
-            // Hamleyi uygula
-            FlameBot_MakeMove(TCHAR_TO_UTF8(*UCIMove));
-            Result.bIsValid = true;
+            // Motor arada değiştirildiyse hamle uygulanmaz (aynı anda tek motor kuralı).
+            if (bStillActive) B->MakeMove(TCHAR_TO_UTF8(*UCIMove));
+            else Result.bIsValid = false;
         }
 
         // Game Thread'e dön, eventi tetikle

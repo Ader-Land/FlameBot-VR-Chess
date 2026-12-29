@@ -514,8 +514,13 @@ Chess::MoveType Chess::makeMove(Move move, Side side, Board& board)
         board.setKingMoved(side, true);
     if(movingPiece == Piece::Rook)
     {
-        if ((File)fromFile == File::A) board.setQueenRookMoved(side, true);
-        if ((File)fromFile == File::H) board.setKingRookMoved(side, true);
+        // Yalniz baslangic karesindeki (kose) kale hamlesi rok hakkini dusurur; a/h sutununun ortasindaki kale degil.
+        const int homeRank = (side == Side::White) ? 1 : 8;
+        if (fromRank == homeRank)
+        {
+            if ((File)fromFile == File::A) board.setQueenRookMoved(side, true);
+            if ((File)fromFile == File::H) board.setKingRookMoved(side, true);
+        }
     }
 
     Square targetSquare = board.getSquare(move.getTo().getCoordinate());
